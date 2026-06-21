@@ -11,7 +11,7 @@ A production-ready Django package for safe and configurable concurrent testing w
 ## 🚀 Features
 
 - **🔒 Secure Database Templating**: Zero-config parallel testing with isolated database instances
-- **⚡ Concurrent Test Execution**: ThreadPoolExecutor and asyncio-based concurrency
+- **⚡ Concurrent Test Execution**: ThreadPoolExecutor-based parallel execution across isolated worker databases
 - **📊 Timing Analytics**: Comprehensive test timing analysis and benchmarking
 - **🛡️ Concurrency Safety**: Middleware for detecting race conditions and state mutations
 - **🔧 Runtime Configuration**: Dynamic worker scaling and timeout management
@@ -32,16 +32,27 @@ pip install django-concurrent-test
 
 ```python
 # settings.py
-INSTALLED_APPS = [
-    # ... your apps
-    'django_concurrent_test',
-]
+TEST_RUNNER = 'django_concurrent_test.runner.ConcurrentTestRunner'
 
-# Enable concurrent testing
-DJANGO_ENABLE_CONCURRENT = True
+CONCURRENT_TEST = {
+    'ENABLED': True,
+    'WORKERS': 4,  # auto-detected if not set
+}
 ```
 
-### Command Line Usage
+Then run your tests normally:
+
+```bash
+python manage.py test
+```
+
+To enable via environment variable instead of settings:
+
+```bash
+DJANGO_ENABLE_CONCURRENT=True python manage.py test
+```
+
+### Pytest Usage
 
 ```bash
 # Run tests with concurrent execution
@@ -293,19 +304,14 @@ for test_name, duration in fastest:
 ### Environment Validation
 
 ```python
-from django_concurrent_test.security import (
-    security_context, 
-    get_safe_worker_count,
-    validate_environment
-)
+from django_concurrent_test.security import validate_environment, get_safe_worker_count
 
-# Validate environment before testing
-with security_context():
-    worker_count = get_safe_worker_count()
-    print(f"Safe worker count: {worker_count}")
-
-# Manual validation
+# Validate worker count and timeout settings
 validate_environment()
+
+# Query the auto-detected safe worker count
+worker_count = get_safe_worker_count()
+print(f"Safe worker count: {worker_count}")
 ```
 
 ### Resource Monitoring
@@ -345,23 +351,17 @@ class CustomConcurrentRunner(ConcurrentTestRunner):
         return failures
 ```
 
-### Database Isolation Testing
+### Database Isolation
+
+The runner automatically verifies worker database isolation before starting. Each worker gets its own cloned database via a `dct_worker_N` Django connection alias, so tests in different workers never share database state.
+
+To check if a database is ready before connecting:
 
 ```python
-from django_concurrent_test.db import verify_database_isolation
+from django_concurrent_test.db import wait_for_database_ready
 
-def test_database_isolation():
-    """Verify that worker databases are properly isolated."""
-    
-    # Run concurrent tests
-    runner = ConcurrentTestRunner()
-    failures = runner.run_tests(['myapp.tests'])
-    
-    # Verify isolation
-    worker_connections = runner.get_worker_connections()
-    isolation_verified = verify_database_isolation(worker_connections)
-    
-    assert isolation_verified, "Database isolation verification failed"
+ready = wait_for_database_ready('test_db', timeout=30)
+assert ready, "Database not ready within timeout"
 ```
 
 ## 📈 Performance Monitoring

@@ -50,6 +50,9 @@ Thumbs.db
 secrets.json
 config.local.*
 
+# === Claude Code internal files ===
+.claude/
 
+# === AI-generated planning/summary docs ===
+*_SUMMARY.md
 PRODUCTION_READINESS.md
-RELEASE_PREPARATION_SUMMARY.md
