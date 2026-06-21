@@ -425,12 +425,14 @@ class ConcurrentTestRunner(DiscoverRunner):
         # Read from settings.CONCURRENT_TEST dict (Improvement F)
         concurrent_cfg = getattr(settings, 'CONCURRENT_TEST', {})
 
-        # Worker count: kwargs > settings > env var > auto-detect
+        # Worker count: kwargs > env var > settings > auto-detect
+        # Env var beats settings so CI / benchmarks can override without
+        # editing settings.py.
         workers_from_env = int(os.environ.get('DJANGO_TEST_WORKERS', 0))
         self.worker_count = (
             kwargs.get('workers')
-            or concurrent_cfg.get('WORKERS')
             or (workers_from_env if workers_from_env > 0 else None)
+            or concurrent_cfg.get('WORKERS')
             or get_safe_worker_count()
         )
 
