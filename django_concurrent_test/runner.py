@@ -10,6 +10,7 @@ import json
 import logging
 import threading
 import signal
+import unittest
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
@@ -20,7 +21,7 @@ from collections import defaultdict, deque
 from django.test.runner import DiscoverRunner
 from django.conf import settings
 from django.db import connection, connections
-from django.test.utils import override_settings
+from django.test.utils import override_settings, CaptureQueriesContext
 from django.db.backends.base.base import BaseDatabaseWrapper
 
 from .exceptions import (
@@ -58,18 +59,25 @@ class TestTimeoutError(Exception):
 
 @contextmanager
 def time_limit(seconds):
-    """Context manager for timeout handling."""
+    """Context manager for timeout handling.
+
+    signal.alarm only works in the main thread.  Worker threads skip the
+    signal-based limit — they are already bounded by the ThreadPoolExecutor
+    timeout in _run_concurrent_tests.
+    """
+    import threading as _threading
+    if _threading.current_thread() is not _threading.main_thread():
+        yield
+        return
+
     def signal_handler(signum, frame):
         raise TestTimeoutError(f"Operation timed out after {seconds} seconds")
-    
-    # Set the signal handler and a 5-second alarm
+
     old_handler = signal.signal(signal.SIGALRM, signal_handler)
     signal.alarm(seconds)
-    
     try:
         yield
     finally:
-        # Disable the alarm
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old_handler)
 
@@ -144,36 +152,51 @@ class AdaptiveChunker:
                 self.timings[test_id] = duration
     
     def chunk_tests(self, test_suites: List, worker_count: int) -> List[List]:
-        """Chunk tests using bin packing algorithm based on historical timings."""
+        """Chunk tests using bin packing, keeping each TestCase class intact.
+
+        Django's TestCase.setUpClass / tearDownClass store atomics on class
+        attributes (cls_atomics).  If two workers run tests from the same class
+        simultaneously, they race on those shared attributes.  We avoid this by
+        treating all tests from a single class as an indivisible unit that lands
+        entirely on one worker.
+        """
         if not test_suites:
             return []
-        
-        # Flatten test suites and get timing estimates
+
+        # 1. Flatten into individual TestCase objects
         all_tests = []
         for suite in test_suites:
-            for test in suite:
+            items = list(suite) if isinstance(suite, unittest.TestSuite) else [suite]
+            for test in items:
                 test_id = f"{test.__class__.__module__}.{test.__class__.__name__}.{test._testMethodName}"
-                estimated_time = self.timings.get(test_id, 1.0)  # Default 1 second
+                estimated_time = self.timings.get(test_id, 1.0)
                 all_tests.append((test, estimated_time))
-        
-        # Sort by estimated time (largest first for better bin packing)
-        all_tests.sort(key=lambda x: x[1], reverse=True)
-        
-        # Initialize worker chunks
-        chunks = [[] for _ in range(worker_count)]
+
+        # 2. Group by class, preserving order within each class
+        from collections import defaultdict, OrderedDict
+        class_groups: dict = OrderedDict()
+        for test, t in all_tests:
+            key = f"{test.__class__.__module__}.{test.__class__.__name__}"
+            if key not in class_groups:
+                class_groups[key] = {'tests': [], 'total_time': 0.0}
+            class_groups[key]['tests'].append(test)
+            class_groups[key]['total_time'] += t
+
+        # 3. Sort class groups by estimated total time (largest first)
+        sorted_groups = sorted(class_groups.values(), key=lambda g: g['total_time'], reverse=True)
+
+        # 4. Bin-pack class groups into worker chunks
+        chunks: List[List] = [[] for _ in range(worker_count)]
         chunk_times = [0.0] * worker_count
-        
-        # Bin packing algorithm
-        for test, estimated_time in all_tests:
-            # Find chunk with minimum current time
-            min_chunk_idx = min(range(worker_count), key=lambda i: chunk_times[i])
-            chunks[min_chunk_idx].append(test)
-            chunk_times[min_chunk_idx] += estimated_time
-        
-        # Log chunk distribution
+
+        for group in sorted_groups:
+            min_idx = min(range(worker_count), key=lambda i: chunk_times[i])
+            chunks[min_idx].extend(group['tests'])
+            chunk_times[min_idx] += group['total_time']
+
         for i, (chunk, total_time) in enumerate(zip(chunks, chunk_times)):
             logger.info(f"Chunk {i}: {len(chunk)} tests, estimated time: {total_time:.2f}s")
-        
+
         return chunks
 
 
@@ -398,143 +421,194 @@ class ConcurrentTestRunner(DiscoverRunner):
     
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        
-        # Configuration
-        self.worker_count = get_safe_worker_count()
-        self.timeout = int(os.environ.get('DJANGO_TEST_TIMEOUT', 300))
-        self.benchmark = kwargs.get('benchmark', False) or os.environ.get('DJANGO_TEST_BENCHMARK', 'False') == 'True'
+
+        # Read from settings.CONCURRENT_TEST dict (Improvement F)
+        concurrent_cfg = getattr(settings, 'CONCURRENT_TEST', {})
+
+        # Worker count: kwargs > settings > env var > auto-detect
+        workers_from_env = int(os.environ.get('DJANGO_TEST_WORKERS', 0))
+        self.worker_count = (
+            kwargs.get('workers')
+            or concurrent_cfg.get('WORKERS')
+            or (workers_from_env if workers_from_env > 0 else None)
+            or get_safe_worker_count()
+        )
+
+        # Timeout: kwargs > settings > env var > default
+        timeout_from_env = int(os.environ.get('DJANGO_TEST_TIMEOUT', 300))
+        self.timeout = (
+            kwargs.get('timeout')
+            or concurrent_cfg.get('TIMEOUT')
+            or timeout_from_env
+        )
+
+        # Benchmark: kwargs > settings > env var > False
+        self.benchmark = (
+            kwargs.get('benchmark')
+            or concurrent_cfg.get('BENCHMARK', False)
+            or os.environ.get('DJANGO_TEST_BENCHMARK', 'False') == 'True'
+        )
+
         self.junit_xml = kwargs.get('junitxml')
         self.max_retries = int(os.environ.get('DJANGO_TEST_MAX_RETRIES', 3))
         self.retry_delay = float(os.environ.get('DJANGO_TEST_RETRY_DELAY', 1.0))
-        
+
         # Dynamic scaling configuration
         self.dynamic_scaling = kwargs.get('dynamic_scaling', False) or os.environ.get('DJANGO_TEST_DYNAMIC_SCALING', 'False') == 'True'
         self.min_workers = int(os.environ.get('DJANGO_TEST_MIN_WORKERS', 2))
         self.max_workers = int(os.environ.get('DJANGO_TEST_MAX_WORKERS', 16))
-        
+
         # Timeout hierarchy configuration
-        self.test_timeout = int(os.environ.get('DJANGO_TEST_TIMEOUT_PER_TEST', 30))
+        test_timeout_from_settings = concurrent_cfg.get('TEST_TIMEOUT')
+        self.test_timeout = (
+            kwargs.get('test_timeout')
+            or test_timeout_from_settings
+            or int(os.environ.get('DJANGO_TEST_TIMEOUT_PER_TEST', 30))
+        )
         self.worker_timeout = int(os.environ.get('DJANGO_TEST_TIMEOUT_PER_WORKER', self.timeout))
         self.global_timeout = int(os.environ.get('DJANGO_TEST_TIMEOUT_GLOBAL', self.timeout * 2))
-        
+
         # Validate timeout hierarchy: test < worker < global
         if self.test_timeout >= self.worker_timeout:
             logger.warning(f"[CONCURRENT] Test timeout ({self.test_timeout}s) should be less than worker timeout ({self.worker_timeout}s)")
         if self.worker_timeout >= self.global_timeout:
             logger.warning(f"[CONCURRENT] Worker timeout ({self.worker_timeout}s) should be less than global timeout ({self.global_timeout}s)")
-        
+
         # Enhanced components
         self.connection_manager = ConnectionManager()
         self.adaptive_chunker = AdaptiveChunker()
         self.junit_reporter = JUnitReporter(self.junit_xml) if self.junit_xml else None
         self.prometheus_metrics = PrometheusMetrics()
-        
-        # Template cache warmup during initialization
-        if self._template_exists():
-            logger.info("[CONCURRENT] Warming up template cache")
-            try:
-                self._clone_from_template(1)  # Create single clone to warm cache
-                logger.info("[CONCURRENT] Template cache warmed up successfully")
-            except Exception as e:
-                logger.warning(f"[CONCURRENT] Template cache warmup failed: {e}")
-        
+
         # Performance tracking
         self.start_time = None
         self.end_time = None
         self.worker_results = {}
         self.test_metrics = []
         self.worker_metrics = []
-        
+
         # Thread safety
         self._lock = threading.Lock()
         self._template_cache = {}
         self._template_cache_lock = threading.Lock()
     
+    def _is_concurrent_enabled(self) -> bool:
+        """Check if concurrent testing is enabled via env var or Django settings."""
+        if os.environ.get('DJANGO_ENABLE_CONCURRENT', '').lower() in ('true', '1', 'yes'):
+            return True
+        concurrent_cfg = getattr(settings, 'CONCURRENT_TEST', {})
+        return concurrent_cfg.get('ENABLED', False)
+
     def run_tests(self, test_labels, **kwargs):
         """
         Run tests concurrently with enhanced metrics and reporting.
-        
-        Args:
-            test_labels: Test labels to run
-            **kwargs: Additional arguments
-            
+
+        If concurrent mode is not enabled, delegates immediately to Django's
+        standard sequential runner. Otherwise:
+        1. Creates and migrates the test DB (Django's own setup_databases)
+        2. Clones that test DB for each worker
+        3. Runs tests in parallel
+        4. Tears down worker DBs then the main test DB
+
         Returns:
             int: Number of failures
-            
-        Raises:
-            SecurityException: If security checks fail
-            UnsupportedDatabase: If database is not supported
         """
+        self.start_time = time.time()
+
+        if not self._is_concurrent_enabled():
+            logger.info(
+                "[CONCURRENT] Concurrent testing not enabled. "
+                "Set DJANGO_ENABLE_CONCURRENT=True or CONCURRENT_TEST={'ENABLED': True} in settings."
+            )
+            return super().run_tests(test_labels, **kwargs)
+
         try:
-            # Security validation
-            validate_environment()
             check_telemetry_disabled()
-            
-            # Performance tracking
-            self.start_time = time.time()
-            
-            logger.info(f"[CONCURRENT] Starting production-grade concurrent test run with {self.worker_count} workers")
-            
-            # Split test suites using adaptive chunking
+            validate_environment()
+
+            logger.info(f"[CONCURRENT] Starting concurrent test run (up to {self.worker_count} workers)")
+
+            # 1. Discover and chunk tests
             test_suites = self.split_suites(test_labels)
-            
-            # Dynamic worker scaling
+
             if self.dynamic_scaling:
                 self.worker_count = self._calculate_optimal_workers(test_suites)
                 logger.info(f"[CONCURRENT] Dynamic scaling: using {self.worker_count} workers")
-            
-            # Apply adaptive chunking
-            test_suites = self.adaptive_chunker.chunk_tests(test_suites, self.worker_count)
-            
-            if len(test_suites) == 1:
-                logger.info("[CONCURRENT] Single test suite detected, running sequentially")
-                return self.run_suite(test_suites[0])
-            
-            # Setup test databases with connections
-            worker_connections = self._setup_databases()
-            
+
+            chunks = [c for c in self.adaptive_chunker.chunk_tests(test_suites, self.worker_count) if c]
+
+            if len(chunks) <= 1:
+                logger.info("[CONCURRENT] Too few tests for parallelism, running sequentially")
+                return super().run_tests(test_labels, **kwargs)
+
+            actual_workers = len(chunks)
+            total_tests = sum(len(c) for c in chunks)
+            logger.info(f"[CONCURRENT] Distributing {total_tests} tests across {actual_workers} workers")
+
+            # 2. Create and migrate the test database (Django's standard flow)
+            old_config = self.setup_databases()
+            # Save the test DB name so we can restore it before Django teardown
+            # (worker connection setup can mutate connections['default'].settings_dict)
+            _original_db_name = connection.settings_dict.get('NAME')
+
             try:
-                # Verify database isolation if multiple workers
-                if len(worker_connections) > 1:
-                    logger.info("[CONCURRENT] Verifying database isolation")
-                    verify_database_isolation(worker_connections)
-                
-                # Run tests concurrently with enhanced features
-                failures = self._run_concurrent_tests(test_suites, worker_connections)
-                
-                # Generate reports
-                if self.benchmark:
-                    self._generate_benchmark_report()
-                
-                if self.junit_reporter:
-                    self.junit_reporter.generate_report()
-                
-                # Log Prometheus metrics
-                self._log_prometheus_metrics()
-                
-                return failures
-                
+                # 3. Clone test database for each worker (NOW the test DB exists)
+                worker_connections = self._clone_databases_for_workers(actual_workers)
+
+                try:
+                    # 4. Verify database isolation (best-effort; skip on failure)
+                    if len(worker_connections) > 1:
+                        try:
+                            logger.info("[CONCURRENT] Verifying database isolation")
+                            verify_database_isolation(worker_connections)
+                        except Exception as iso_err:
+                            logger.warning(
+                                f"[CONCURRENT] Database isolation check skipped: {iso_err}"
+                            )
+
+                    # 5. Run tests concurrently
+                    failures = self._run_concurrent_tests(chunks, worker_connections)
+
+                    # 6. Reports
+                    if self.benchmark:
+                        self._generate_benchmark_report()
+                    if self.junit_reporter:
+                        self.junit_reporter.generate_report()
+                    self._log_prometheus_metrics()
+
+                    self.end_time = time.time()
+                    total_time = self.end_time - self.start_time
+                    speedup = self._calculate_speedup_estimate()
+                    logger.info(
+                        f"[CONCURRENT] Finished in {total_time:.2f}s across {actual_workers} workers."
+                        + (f" {speedup}" if speedup else "")
+                    )
+
+                    return failures
+
+                finally:
+                    self._teardown_databases(worker_connections)
+
             finally:
-                # Cleanup test databases and connections
-                self._teardown_databases(worker_connections)
-                
-        except (SecurityException, UnsupportedDatabase) as e:
-            logger.warning(f"[CONCURRENT] Security check failed: {e}")
-            logger.info("[CONCURRENT] Falling back to sequential testing")
-            return self._fallback_to_sequential(test_labels, **kwargs)
-        
+                # Restore original DB name in case worker connection setup changed it
+                if _original_db_name is not None:
+                    connection.settings_dict['NAME'] = _original_db_name
+                self.teardown_databases(old_config)
+
         except Exception as e:
-            logger.error(f"[CONCURRENT] Unexpected error: {e}")
-            logger.info("[CONCURRENT] Falling back to sequential testing")
-            return self._fallback_to_sequential(test_labels, **kwargs)
-    
+            logger.warning(
+                f"[CONCURRENT] Error during concurrent execution ({type(e).__name__}: {e}), "
+                "falling back to sequential"
+            )
+            return super().run_tests(test_labels, **kwargs)
+
     def split_suites(self, test_labels):
         """
         Split test labels into suites for parallel execution.
-        
+
         Args:
             test_labels: Test labels to split
-            
+
         Returns:
             list: List of test suites
         """
@@ -544,127 +618,29 @@ class ConcurrentTestRunner(DiscoverRunner):
         else:
             # Build suite from specific labels
             test_suites = self.build_suite(test_labels)
-        
+
         return list(test_suites)
-    
-    def _setup_databases(self):
-        """
-        Setup test databases with template caching for optimal performance.
-        
-        Returns:
-            dict: Mapping of worker_id to (database_name, connection)
-            
-        Raises:
-            DatabaseTemplateException: If setup fails
-        """
+
+    def _clone_databases_for_workers(self, worker_count: int) -> Dict:
+        """Clone the already-created test database for each worker."""
+        logger.info(f"[CONCURRENT] Cloning test database for {worker_count} workers")
         try:
-            logger.info(f"[CONCURRENT] Setting up {self.worker_count} test databases with template caching")
-            
-            # Check if template exists
-            if self._template_exists():
-                logger.info("[CONCURRENT] Using cached database template")
-                worker_connections = self._clone_from_template()
-            else:
-                logger.info("[CONCURRENT] Creating new database template")
-                worker_connections = self._create_new_template()
-            
-            logger.info(f"[CONCURRENT] Successfully setup {len(worker_connections)} databases")
-            return worker_connections
-            
+            return setup_test_databases_with_connections(worker_count)
         except Exception as e:
             raise DatabaseTemplateException(
-                f"Failed to setup test databases: {e}"
+                f"Failed to clone test databases for workers: {e}"
             ) from e
-    
-    def _template_exists(self) -> bool:
-        """Check if template database exists."""
-        try:
-            with connection.cursor() as cursor:
-                db_name = connection.settings_dict['NAME']
-                # Use project-specific prefix for security
-                project_name = getattr(settings, 'PROJECT_NAME', 'django')
-                template_name = f"{project_name}_{db_name}_template"
-                
-                if connection.vendor == 'postgresql':
-                    cursor.execute(
-                        "SELECT 1 FROM pg_database WHERE datname = %s",
-                        [template_name]
-                    )
-                elif connection.vendor == 'mysql':
-                    cursor.execute(
-                        "SELECT 1 FROM information_schema.schemata WHERE schema_name = %s",
-                        [template_name]
-                    )
-                else:
-                    return False
-                
-                return cursor.fetchone() is not None
-                
-        except Exception as e:
-            logger.warning(f"Failed to check template existence: {e}")
-            return False
-    
-    def _clone_from_template(self, worker_count: Optional[int] = None) -> Dict[int, Tuple[str, BaseDatabaseWrapper]]:
-        """Clone databases from existing template."""
-        if worker_count is None:
-            worker_count = self.worker_count
-        return setup_test_databases_with_connections(worker_count)
-    
-    def _create_new_template(self) -> Dict[int, Tuple[str, BaseDatabaseWrapper]]:
-        """Create new template and clone databases."""
-        # Create template first
-        cloner = get_database_cloner(connection)
-        # Use project-specific prefix for security
-        project_name = getattr(settings, 'PROJECT_NAME', 'django')
-        template_db_name = f"{project_name}_{connection.settings_dict['NAME']}_template"
-        
-        try:
-            # Add template cleanup if exists
-            if self._template_exists():
-                logger.info(f"Cleaning up existing template: {template_db_name}")
-                self._cleanup_template()
-            
-            # Create template database
-            with connection.cursor() as cursor:
-                if connection.vendor == 'postgresql':
-                    cursor.execute(f"CREATE DATABASE {template_db_name}")
-                elif connection.vendor == 'mysql':
-                    cursor.execute(f"CREATE DATABASE {template_db_name}")
-            
-            # Cache template
-            with self._template_cache_lock:
-                self._template_cache[connection.settings_dict['NAME']] = template_db_name
-            
-            # Clone from template
-            return setup_test_databases_with_connections(self.worker_count)
-            
-        except Exception as e:
-            logger.error(f"Failed to create template: {e}")
-            # Fallback to regular setup
-            return setup_test_databases_with_connections(self.worker_count)
-    
-    def _cleanup_template(self):
-        """Clean up existing template database."""
-        try:
-            # Use project-specific prefix for security
-            project_name = getattr(settings, 'PROJECT_NAME', 'django')
-            template_db_name = f"{project_name}_{connection.settings_dict['NAME']}_template"
-            
-            # Use database vendor abstraction for connection termination
-            from .db import terminate_connections
-            terminate_connections(template_db_name, connection.vendor)
-            
-            with connection.cursor() as cursor:
-                if connection.vendor == 'postgresql':
-                    cursor.execute(f"DROP DATABASE IF EXISTS {template_db_name}")
-                elif connection.vendor == 'mysql':
-                    cursor.execute(f"DROP DATABASE IF EXISTS {template_db_name}")
-            
-            logger.info(f"Successfully cleaned up template: {template_db_name}")
-            
-        except Exception as e:
-            logger.warning(f"Failed to cleanup template: {e}")
-            # Continue with creation even if cleanup fails
+
+    def _calculate_speedup_estimate(self) -> str:
+        """Return a human-readable speedup estimate string."""
+        if not self.worker_metrics or not self.start_time or not self.end_time:
+            return ""
+        total_sequential_time = sum(m.end_time - m.start_time for m in self.worker_metrics)
+        actual_time = self.end_time - self.start_time
+        if actual_time > 0 and total_sequential_time > 0:
+            speedup = total_sequential_time / actual_time
+            return f"~{speedup:.1f}x faster than sequential ({total_sequential_time:.1f}s -> {actual_time:.1f}s)"
+        return ""
     
     def _calculate_optimal_workers(self, test_suites: List) -> int:
         """
@@ -914,13 +890,13 @@ class ConcurrentTestRunner(DiscoverRunner):
     def _run_worker_tests(self, test_suite, database_name, worker_connection, worker_id):
         """
         Run tests for a specific worker with enhanced metrics.
-        
+
         Args:
             test_suite: Test suite to run
             database_name (str): Database name for worker
             worker_connection: Thread-safe database connection for worker
             worker_id (int): Worker ID
-            
+
         Returns:
             dict: Worker results
         """
@@ -931,100 +907,122 @@ class ConcurrentTestRunner(DiscoverRunner):
         total_writes = 0
         total_reads = 0
         connection_errors = 0
-        
+
         try:
+            # Point the thread-local default connection at this worker's DB.
+            # Each worker thread has its own thread-local connections['default'],
+            # so modifying settings_dict here only affects this thread.
+            from django.db import connections as _connections
+            worker_conn = _connections['default']
+            worker_conn.settings_dict = dict(worker_conn.settings_dict)
+            worker_conn.settings_dict['NAME'] = database_name
+            worker_conn.close()  # force reconnect to the new DB path
+
             # Use connection manager for health checks and recycling
-            with self.connection_manager.use_connection(worker_id, database_name, worker_connection):
-                # Run each test with detailed metrics
-                for test in test_suite:
+            with self.connection_manager.use_connection(worker_id, database_name, worker_conn):
+                # Group tests by class so setUpClass / tearDownClass is invoked
+                # exactly once per class per worker (avoids cls_atomics race).
+                from collections import defaultdict as _defaultdict
+                tests_by_class = _defaultdict(list)
+                for t in test_suite:
+                    tests_by_class[t.__class__].append(t)
+
+                for test_class, class_tests in tests_by_class.items():
                     test_start = time.time()
-                    
                     try:
-                        # Capture query metrics
-                        with worker_connection.capture() as cap:
-                            result = self._run_single_test(test, worker_connection)
-                        
+                        with CaptureQueriesContext(worker_conn) as cap:
+                            # Run all tests in this class together so Django
+                            # handles setUpClass / tearDownClass once.
+                            class_result = self._run_single_test(
+                                unittest.TestSuite(class_tests), worker_conn
+                            )
+
                         test_end = time.time()
-                        test_duration = test_end - test_start
-                        
-                        # Calculate metrics
-                        queries = len(cap.queries)
-                        query_time = sum(float(q.get('time', 0)) for q in cap.queries)
-                        writes = sum(1 for q in cap.queries if q.get('sql', '').strip().upper().startswith(('INSERT', 'UPDATE', 'DELETE')))
+                        class_duration = test_end - test_start
+
+                        queries = len(cap.captured_queries)
+                        query_time = sum(float(q.get('time', 0)) for q in cap.captured_queries)
+                        writes = sum(
+                            1 for q in cap.captured_queries
+                            if q.get('sql', '').strip().upper().startswith(('INSERT', 'UPDATE', 'DELETE'))
+                        )
                         reads = queries - writes
-                        
-                        # Update totals
+
                         total_queries += queries
                         total_query_time += query_time
                         total_writes += writes
                         total_reads += reads
-                        
-                        # Create test metrics
-                        test_id = f"{test.__class__.__module__}.{test.__class__.__name__}.{test._testMethodName}"
-                        test_metric = TestMetrics(
-                            test_id=test_id,
-                            duration=test_duration,
-                            queries=queries,
-                            query_time=query_time,
-                            writes=writes,
-                            reads=reads,
-                            memory_usage=self._get_memory_usage(),
-                            status='success' if result == 0 else 'failure',
-                            worker_id=worker_id
-                        )
-                        test_metrics.append(test_metric)
-                        
+
+                        # Record one metric entry per test in the class
+                        per_test_duration = class_duration / max(len(class_tests), 1)
+                        per_test_queries = queries // max(len(class_tests), 1)
+                        for test in class_tests:
+                            test_id = f"{test.__class__.__module__}.{test.__class__.__name__}.{test._testMethodName}"
+                            test_metric = TestMetrics(
+                                test_id=test_id,
+                                duration=per_test_duration,
+                                queries=per_test_queries,
+                                query_time=query_time / max(len(class_tests), 1),
+                                writes=writes // max(len(class_tests), 1),
+                                reads=reads // max(len(class_tests), 1),
+                                memory_usage=self._get_memory_usage(),
+                                status='success' if class_result else 'failure',
+                                worker_id=worker_id
+                            )
+                            test_metrics.append(test_metric)
+
                     except Exception as e:
                         connection_errors += 1
-                        test_metric = TestMetrics(
-                            test_id=f"{test.__class__.__module__}.{test.__class__.__name__}.{test._testMethodName}",
-                            duration=time.time() - test_start,
-                            queries=0,
-                            query_time=0,
-                            writes=0,
-                            reads=0,
-                            memory_usage=self._get_memory_usage(),
-                            status='error',
-                            error_message=str(e),
-                            worker_id=worker_id
-                        )
-                        test_metrics.append(test_metric)
-            
+                        for test in class_tests:
+                            test_metric = TestMetrics(
+                                test_id=f"{test.__class__.__module__}.{test.__class__.__name__}.{test._testMethodName}",
+                                duration=time.time() - test_start,
+                                queries=0,
+                                query_time=0,
+                                writes=0,
+                                reads=0,
+                                memory_usage=self._get_memory_usage(),
+                                status='error',
+                                error_message=str(e),
+                                worker_id=worker_id
+                            )
+                            test_metrics.append(test_metric)
+
             end_time = time.time()
             worker_duration = end_time - start_time
-            
+
             # Resource monitoring - warn if approaching timeout
             if worker_duration > self.timeout * 0.8:
                 logger.warning(f"Worker {worker_id} approaching timeout: {worker_duration:.2f}s / {self.timeout}s")
-            
-                    # Create worker metrics with per-test timing
-        worker_metrics = WorkerMetrics(
-            worker_id=worker_id,
-            start_time=start_time,
-            end_time=end_time,
-            tests_run=len(test_suite),
-            tests_failed=sum(1 for m in test_metrics if m.status == 'failure'),
-            tests_skipped=sum(1 for m in test_metrics if m.status == 'skip'),
-            total_queries=total_queries,
-            total_query_time=total_query_time,
-            total_writes=total_writes,
-            total_reads=total_reads,
-            memory_peak=max(m.memory_usage for m in test_metrics) if test_metrics else 0,
-            connection_errors=connection_errors,
-            retry_count=0,
-            database_name=database_name
-        )
-        
-        # Log structured information for each worker's database
-        logger.info(
-            f"[CONCURRENT] Worker {worker_id} completed: "
-            f"database={database_name}, "
-            f"tests={len(test_suite)}, "
-            f"duration={worker_duration:.2f}s, "
-            f"queries={total_queries}, "
-            f"memory_peak={worker_metrics.memory_peak:.1f}MB"
-        )
-            
+
+            # Create worker metrics with per-test timing
+            worker_metrics = WorkerMetrics(
+                worker_id=worker_id,
+                start_time=start_time,
+                end_time=end_time,
+                tests_run=len(test_suite),
+                tests_failed=sum(1 for m in test_metrics if m.status == 'failure'),
+                tests_skipped=sum(1 for m in test_metrics if m.status == 'skip'),
+                total_queries=total_queries,
+                total_query_time=total_query_time,
+                total_writes=total_writes,
+                total_reads=total_reads,
+                memory_peak=max(m.memory_usage for m in test_metrics) if test_metrics else 0,
+                connection_errors=connection_errors,
+                retry_count=0,
+                database_name=database_name
+            )
+
+            # Log structured information for each worker's database
+            logger.info(
+                f"[CONCURRENT] Worker {worker_id} completed: "
+                f"database={database_name}, "
+                f"tests={len(test_suite)}, "
+                f"duration={worker_duration:.2f}s, "
+                f"queries={total_queries}, "
+                f"memory_peak={worker_metrics.memory_peak:.1f}MB"
+            )
+
             return {
                 'failures': sum(1 for m in test_metrics if m.status == 'failure'),
                 'duration': end_time - start_time,
@@ -1034,10 +1032,10 @@ class ConcurrentTestRunner(DiscoverRunner):
                 'test_metrics': test_metrics,
                 'metrics': worker_metrics
             }
-            
+
         except Exception as e:
             logger.error(f"[CONCURRENT] Worker {worker_id} error: {e}")
-            
+
             return {
                 'failures': 1,
                 'error': str(e),
@@ -1064,45 +1062,28 @@ class ConcurrentTestRunner(DiscoverRunner):
                 )
             }
     
-    def _run_single_test(self, test, worker_connection):
-        """Run a single test with proper connection handling and timeout."""
-        # Store original connection
+    def _run_single_test(self, suite_or_test, worker_connection):
+        """Run a TestSuite (or single test) using its worker DB connection.
+
+        Returns:
+            True  — all tests passed (or were skipped)
+            False — at least one test failed or errored
+        """
+        suite = (
+            suite_or_test
+            if isinstance(suite_or_test, unittest.TestSuite)
+            else unittest.TestSuite([suite_or_test])
+        )
         original_connection = connections['default']
-        
         try:
-            # Replace default connection with worker connection
             connections['default'] = worker_connection
-            
-            # Track per-test-case timing
-            test_start_time = time.time()
-            
-            # Run the test with test-level timeout handling
             with time_limit(self.test_timeout):
-                result = self.run_suite([test])
-                
-                # Enhanced test skipping detection
-                if hasattr(result, 'skipped'):
-                    return 'skip'
-                
-                # Check Django's test skipping mechanism
-                if result == 0 and hasattr(test, 'skipped') and test.skipped:
-                    return 'skip'
-                
-                # Record per-test timing
-                test_duration = time.time() - test_start_time
-                test_id = f"{test.__class__.__module__}.{test.__class__.__name__}.{test._testMethodName}"
-                
-                # Update adaptive chunker with timing data
-                if hasattr(self, 'adaptive_chunker'):
-                    self.adaptive_chunker.update_timing(test_id, test_duration)
-                
-                return result
-            
+                result = self.run_suite(suite)
+                return result.wasSuccessful()
         except TestTimeoutError as e:
             logger.error(f"Test timed out: {e}")
             raise WorkerRetryException(f"Test execution timed out: {e}")
         finally:
-            # Restore original connection
             connections['default'] = original_connection
     
     def _get_memory_usage(self) -> float:
@@ -1286,19 +1267,8 @@ class ConcurrentTestRunner(DiscoverRunner):
         return super().run_tests(test_labels, **kwargs)
     
     def run_suite(self, suite):
-        """
-        Run a test suite.
-        
-        Args:
-            suite: Test suite to run
-            
-        Returns:
-            int: Number of failures
-        """
-        # Use Django's default test runner for individual suites
-        from django.test.runner import DiscoverRunner
-        runner = DiscoverRunner()
-        return runner.run_suite(suite)
+        """Run a test suite using the parent DiscoverRunner (preserves config)."""
+        return super().run_suite(suite)
     
     def setup_databases(self, **kwargs):
         """

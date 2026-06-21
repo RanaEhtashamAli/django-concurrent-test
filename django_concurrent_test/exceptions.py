@@ -40,4 +40,14 @@ class PermissionException(DatabaseTemplateException):
 
 class WorkerRetryException(DatabaseTemplateException):
     """Raised when a worker should be retried due to recoverable errors."""
-    pass 
+    pass
+
+
+class ConcurrentTestException(DatabaseTemplateException):
+    """General exception for concurrent test operations."""
+    pass
+
+
+class TestTimeoutException(DatabaseTemplateException):
+    """Raised when a test exceeds its timeout limit."""
+    pass

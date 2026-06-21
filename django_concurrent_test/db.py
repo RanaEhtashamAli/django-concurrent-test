@@ -378,72 +378,58 @@ class PostgreSQLCloner(DatabaseCloner):
 
 class SQLiteCloner(DatabaseCloner):
     """
-    SQLite database cloner that skips cloning but marks tests as sequential.
-    
-    This cloner is designed for local development where SQLite is used.
-    Since SQLite doesn't support database cloning, it marks tests as sequential
-    to ensure proper isolation.
+    SQLite database cloner using Python's built-in sqlite3.backup() API.
+    Works with both file-based and in-memory SQLite databases.
+    Each worker gets its own temp file copy of the test database.
     """
-    
-    def __init__(self, connection):
-        super().__init__(connection)
-        logger.warning("SQLite detected - tests will run sequentially for proper isolation")
-    
+
     def clone_database(self, worker_id):
-        """
-        SQLite doesn't support database cloning - return original database name.
-        
-        Args:
-            worker_id (int): Worker ID (ignored for SQLite)
-            
-        Returns:
-            str: Original database name
-            
-        Raises:
-            DatabaseCloneException: Always raised for SQLite
-        """
-        raise DatabaseCloneException(
-            "SQLite doesn't support database cloning. "
-            "Tests will run sequentially for proper isolation."
+        import sqlite3
+        import tempfile
+        import os
+
+        fd, worker_db = tempfile.mkstemp(
+            suffix=f'_worker_{worker_id}.db',
+            prefix='dct_sqlite_'
         )
-    
+        os.close(fd)
+
+        try:
+            self.connection.ensure_connection()
+            source = self.connection.connection  # underlying sqlite3.Connection
+            target = sqlite3.connect(worker_db)
+            source.backup(target)
+            target.close()
+            logger.info(f"Created SQLite worker database: {worker_db}")
+            return worker_db
+        except Exception as e:
+            if os.path.exists(worker_db):
+                os.remove(worker_db)
+            raise DatabaseCloneException(
+                f"Failed to clone SQLite database for worker {worker_id}: {e}"
+            ) from e
+
     def clone_databases_batch(self, worker_ids: List[int]) -> List[str]:
-        """
-        SQLite doesn't support batch database cloning.
-        
-        Args:
-            worker_ids (List[int]): List of worker IDs (ignored for SQLite)
-            
-        Returns:
-            List[str]: Empty list since cloning is not supported
-            
-        Raises:
-            DatabaseCloneException: Always raised for SQLite
-        """
-        raise DatabaseCloneException(
-            "SQLite doesn't support batch database cloning. "
-            "Tests will run sequentially for proper isolation."
-        )
-    
+        created = []
+        try:
+            for worker_id in worker_ids:
+                created.append(self.clone_database(worker_id))
+            return created
+        except Exception:
+            for path in created:
+                self.drop_database(path)
+            raise
+
     def drop_database(self, db_name):
-        """
-        SQLite doesn't support dropping databases.
-        
-        Args:
-            db_name (str): Database name (ignored for SQLite)
-        """
-        logger.info(f"SQLite: Skipping database drop for {db_name}")
-    
+        import os
+        try:
+            if os.path.exists(db_name):
+                os.remove(db_name)
+                logger.info(f"Removed SQLite worker database: {db_name}")
+        except Exception as e:
+            logger.warning(f"Failed to remove SQLite database {db_name}: {e}")
+
     def database_exists(self, db_name):
-        """
-        Check if SQLite database exists.
-        
-        Args:
-            db_name (str): Database name to check
-            
-        Returns:
-            bool: True if database file exists
-        """
         import os
         return os.path.exists(db_name)
 
@@ -766,56 +752,57 @@ def get_thread_safe_connection(alias: str = 'default'):
 def get_worker_connection(worker_id: int, database_name: str, alias: str = 'default'):
     """
     Get a dedicated database connection for a specific worker.
-    
-    This function creates or retrieves a cached connection for a worker,
-    ensuring proper isolation and thread safety. The connection is
-    configured to use the worker's specific database.
-    
+
+    Each worker gets its own Django database alias so that Django creates a
+    completely independent DatabaseWrapper object (not a reference to the
+    shared ``connections['default']`` object).  Sharing the same wrapper and
+    mutating its ``settings_dict`` causes all "worker" connections to point at
+    whatever database was configured last — the original connection-sharing bug.
+
     Args:
         worker_id (int): Worker ID
-        database_name (str): Database name for the worker
-        alias (str): Database alias to use
-        
+        database_name (str): Database name (or file path for SQLite) for the worker
+        alias (str): Source database alias whose settings to copy
+
     Returns:
         DatabaseWrapper: Worker-specific database connection
-        
+
     Raises:
         DatabaseCloneException: If connection cannot be established
     """
     global _connection_pool, _connection_pool_lock
-    
+
+    worker_alias = f'dct_worker_{worker_id}'
     connection_key = f"{worker_id}_{database_name}_{alias}"
-    
+
     with _connection_pool_lock:
         if connection_key in _connection_pool:
-            # Return cached connection
-            cached_connection = _connection_pool[connection_key]
+            cached = _connection_pool[connection_key]
             try:
-                # Test if connection is still valid
-                cached_connection.cursor().execute("SELECT 1")
-                return cached_connection
+                cached.cursor().execute("SELECT 1")
+                return cached
             except Exception:
-                # Connection is stale, remove from pool
                 del _connection_pool[connection_key]
-        
+
         try:
-            # Create new connection for worker
-            worker_connection = get_thread_safe_connection(alias)
-            
-            # Configure connection for worker database
-            worker_connection.settings_dict = worker_connection.settings_dict.copy()
-            worker_connection.settings_dict['NAME'] = database_name
-            
-            # Close existing connection and reconnect to new database
-            worker_connection.close()
+            from django.conf import settings as django_settings
+
+            # Build per-worker DB config derived from the source alias
+            base_settings = connections[alias].settings_dict.copy()
+            base_settings['NAME'] = database_name
+
+            # Register a new Django alias — ConnectionHandler lazily creates
+            # a fresh DatabaseWrapper when connections[worker_alias] is first
+            # accessed, giving each worker a truly independent connection.
+            django_settings.DATABASES[worker_alias] = base_settings
+
+            worker_connection = connections[worker_alias]
             worker_connection.ensure_connection()
-            
-            # Cache the connection
+
             _connection_pool[connection_key] = worker_connection
-            
-            logger.debug(f"Created worker connection for worker {worker_id} to {database_name}")
+            logger.debug(f"Created worker connection {worker_alias} -> {database_name}")
             return worker_connection
-            
+
         except Exception as e:
             raise DatabaseCloneException(
                 f"Failed to create worker connection for worker {worker_id}: {e}"
@@ -825,30 +812,32 @@ def get_worker_connection(worker_id: int, database_name: str, alias: str = 'defa
 def close_worker_connection(worker_id: int, database_name: str, alias: str = 'default'):
     """
     Close and remove a worker's database connection from the pool.
-    
-    This function properly closes a worker's database connection and
-    removes it from the connection pool to prevent connection leaks.
-    
-    Args:
-        worker_id (int): Worker ID
-        database_name (str): Database name for the worker
-        alias (str): Database alias used
+
+    Also removes the dynamic Django alias added by get_worker_connection.
     """
     global _connection_pool, _connection_pool_lock
-    
+
+    worker_alias = f'dct_worker_{worker_id}'
     connection_key = f"{worker_id}_{database_name}_{alias}"
-    
+
     with _connection_pool_lock:
         if connection_key in _connection_pool:
             try:
-                # Close the connection
                 _connection_pool[connection_key].close()
                 logger.debug(f"Closed worker connection for worker {worker_id}")
             except Exception as e:
                 logger.warning(f"Error closing worker connection for worker {worker_id}: {e}")
             finally:
-                # Remove from pool
                 del _connection_pool[connection_key]
+
+        # Remove the dynamic alias so Django doesn't keep a stale reference
+        try:
+            from django.conf import settings as django_settings
+            django_settings.DATABASES.pop(worker_alias, None)
+            if worker_alias in connections._connections:
+                del connections._connections[worker_alias]
+        except Exception as e:
+            logger.debug(f"Could not clean up alias {worker_alias}: {e}")
 
 
 def clear_connection_pool():
@@ -1259,51 +1248,52 @@ def verify_database_isolation(worker_connections):
         DatabaseCloneException: If isolation verification fails
     """
     if len(worker_connections) < 2:
-        # Need at least 2 databases to test isolation
         return True
-    
+
+    first_worker_id = min(worker_connections.keys())
+    first_db_name, first_connection = worker_connections[first_worker_id]
+
+    # Use portable DDL: INTEGER PRIMARY KEY works on SQLite, PostgreSQL, and MySQL.
     try:
-        # Create test data in first worker database
-        first_worker_id = min(worker_connections.keys())
-        first_db_name, first_connection = worker_connections[first_worker_id]
-        
-        # Create a test table and insert data
         with first_connection.cursor() as cursor:
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS isolation_test (
-                    id SERIAL PRIMARY KEY,
-                    worker_id INTEGER,
-                    test_data TEXT
-                )
-            """)
             cursor.execute(
-                "INSERT INTO isolation_test (worker_id, test_data) VALUES (%s, %s)",
-                [first_worker_id, f"test_data_from_worker_{first_worker_id}"]
+                "CREATE TABLE IF NOT EXISTS dct_isolation_test "
+                "(id INTEGER PRIMARY KEY, worker_id INTEGER, test_data TEXT)"
             )
-        
-        # Verify data doesn't exist in other databases
+            cursor.execute(
+                "INSERT INTO dct_isolation_test (worker_id, test_data) VALUES (%s, %s)",
+                [first_worker_id, f"from_worker_{first_worker_id}"],
+            )
+
         for worker_id, (db_name, conn) in worker_connections.items():
             if worker_id == first_worker_id:
                 continue
-            
             with conn.cursor() as cursor:
-                cursor.execute("SELECT COUNT(*) FROM isolation_test")
-                count = cursor.fetchone()[0]
-                
+                try:
+                    cursor.execute("SELECT COUNT(*) FROM dct_isolation_test")
+                    count = cursor.fetchone()[0]
+                except Exception:
+                    # Table doesn't exist in this DB → correctly isolated
+                    count = 0
+
                 if count > 0:
                     raise DatabaseCloneException(
                         f"Database isolation failed: Worker {worker_id} database "
                         f"contains data from worker {first_worker_id}"
                     )
-        
-        # Clean up test data
-        with first_connection.cursor() as cursor:
-            cursor.execute("DROP TABLE IF EXISTS isolation_test")
-        
+
         logger.info("Database isolation verification passed")
         return True
-        
+
+    except DatabaseCloneException:
+        raise
     except Exception as e:
         raise DatabaseCloneException(
             f"Database isolation verification failed: {e}"
-        ) from e 
+        ) from e
+    finally:
+        try:
+            with first_connection.cursor() as cursor:
+                cursor.execute("DROP TABLE IF EXISTS dct_isolation_test")
+        except Exception:
+            pass

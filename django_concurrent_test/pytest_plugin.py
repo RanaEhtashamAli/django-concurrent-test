@@ -27,63 +27,63 @@ logger = logging.getLogger(__name__)
 def pytest_addoption(parser):
     """Add command-line options for concurrent testing."""
     group = parser.getgroup('concurrent', 'Concurrent testing options')
-    
+
     group.addoption(
         '--concurrent',
         action='store_true',
         default=False,
         help='Enable concurrent test execution'
     )
-    
+
     group.addoption(
         '--workers',
         type=int,
         default=None,
         help='Number of worker processes (default: auto-detect)'
     )
-    
+
     group.addoption(
         '--timeout',
         type=int,
         default=300,
         help='Global timeout in seconds for all tests (default: 300)'
     )
-    
+
     group.addoption(
         '--test-timeout',
         type=int,
         default=60,
         help='Timeout in seconds for individual tests (default: 60)'
     )
-    
+
     group.addoption(
         '--worker-timeout',
         type=int,
         default=120,
         help='Timeout in seconds for worker processes (default: 120)'
     )
-    
+
     group.addoption(
         '--export-timings',
         type=str,
         default=None,
         help='Export test timings to JSON file'
     )
-    
+
     group.addoption(
         '--import-timings',
         type=str,
         default=None,
         help='Import test timings from JSON file'
     )
-    
+
     group.addoption(
         '--export-timings-csv',
         type=str,
         default=None,
         help='Export test timings to CSV file'
     )
-    
+
     group.addoption(
         '--import-timings-csv',
         type=str,
@@ -93,10 +93,26 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     """Configure pytest for concurrent testing."""
-    if config.getoption('--concurrent'):
-        # Register the concurrent test runner
+    try:
+        concurrent = config.getoption('--concurrent', default=False)
+    except ValueError:
+        concurrent = False
+
+    if concurrent:
+        # Auto-set the env var so ConcurrentTestRunner knows to run concurrently
+        os.environ.setdefault('DJANGO_ENABLE_CONCURRENT', 'True')
+
+        workers = config.getoption('--workers', default=None)
+        if workers:
+            os.environ['DJANGO_TEST_WORKERS'] = str(workers)
+
+        timeout = config.getoption('--timeout', default=None)
+        if timeout:
+            os.environ['DJANGO_TEST_TIMEOUT'] = str(timeout)
+
+        # Register the timing-collection plugin
         config.pluginmanager.register(ConcurrentTestPlugin(config), 'concurrent_test_plugin')
-        
+
         # Set up logging
         logging.basicConfig(
             level=logging.INFO,
@@ -105,11 +121,16 @@ def pytest_configure(config):
 
 def pytest_sessionstart(session):
     """Handle session start for concurrent testing."""
-    if session.config.getoption('--concurrent'):
+    try:
+        concurrent = session.config.getoption('--concurrent', default=False)
+    except ValueError:
+        concurrent = False
+
+    if concurrent:
         logger.info("Starting concurrent test session")
-        
+
         # Import timings if specified
-        import_timings_path = session.config.getoption('--import-timings')
+        import_timings_path = session.config.getoption('--import-timings', default=None)
         if import_timings_path:
             try:
                 timings = load_timings(import_timings_path)
@@ -119,11 +140,16 @@ def pytest_sessionstart(session):
 
 def pytest_sessionfinish(session, exitstatus):
     """Handle session finish for concurrent testing."""
-    if session.config.getoption('--concurrent'):
+    try:
+        concurrent = session.config.getoption('--concurrent', default=False)
+    except ValueError:
+        concurrent = False
+
+    if concurrent:
         logger.info("Finishing concurrent test session")
-        
+
         # Export timings if specified
-        export_timings_path = session.config.getoption('--export-timings')
+        export_timings_path = session.config.getoption('--export-timings', default=None)
         if export_timings_path:
             try:
                 # Get timings from the plugin if available
@@ -133,9 +159,9 @@ def pytest_sessionfinish(session, exitstatus):
                     logger.info(f"Exported {len(plugin.timings)} timing records to {export_timings_path}")
             except Exception as e:
                 logger.warning(f"Failed to export timings to {export_timings_path}: {e}")
-        
+
         # Export CSV timings if specified
-        export_csv_path = session.config.getoption('--export-timings-csv')
+        export_csv_path = session.config.getoption('--export-timings-csv', default=None)
         if export_csv_path:
             try:
                 plugin = session.config.pluginmanager.get_plugin('concurrent_test_plugin')
@@ -145,102 +171,51 @@ def pytest_sessionfinish(session, exitstatus):
             except Exception as e:
                 logger.warning(f"Failed to export CSV timings to {export_csv_path}: {e}")
 
+
 class ConcurrentTestPlugin:
-    """Pytest plugin for concurrent test execution."""
-    
+    """
+    Pytest plugin for concurrent test timing collection.
+
+    This plugin no longer intercepts test execution (which would break
+    pytest-django's class-level DB setup). Instead it hooks into the
+    report phase to collect per-test timing and status information.
+    """
+
     def __init__(self, config):
         self.config = config
-        self.runner = None
         self.timings = {}
         self._lock = threading.Lock()
-        
-        # Get configuration options
-        self.workers = config.getoption('--workers')
-        self.timeout = config.getoption('--timeout')
-        self.test_timeout = config.getoption('--test-timeout')
-        self.worker_timeout = config.getoption('--worker-timeout')
-        
-        # Import CSV timings if specified
-        import_csv_path = config.getoption('--import-timings-csv')
+
+        import_csv_path = config.getoption('--import-timings-csv', default=None)
         if import_csv_path:
             try:
                 csv_timings = import_timings_from_csv(import_csv_path)
-                with self._lock:
-                    self.timings.update(csv_timings)
+                self.timings.update(csv_timings)
                 logger.info(f"Imported {len(csv_timings)} timing records from CSV {import_csv_path}")
             except Exception as e:
-                logger.warning(f"Failed to import CSV timings from {import_csv_path}: {e}")
-    
-    def pytest_runtest_protocol(self, item, nextitem):
-        """Execute test with concurrent runner."""
-        if not self.runner:
-            self.runner = ConcurrentTestRunner(
-                workers=self.workers,
-                timeout=self.timeout,
-                test_timeout=self.test_timeout,
-                worker_timeout=self.worker_timeout
-            )
-        
-        # Check if this is a Django test case
-        if not hasattr(item, 'obj') or not hasattr(item.obj, '__self__'):
-            return None  # Let pytest handle non-Django tests
-        
-        test_instance = item.obj.__self__
-        if not isinstance(test_instance, TestCase):
-            return None  # Let pytest handle non-TestCase tests
-        
-        # Execute test with timeout
-        start_time = time.time()
-        test_name = f"{test_instance.__class__.__name__}.{item.name}"
-        
-        logger.info(f"Starting test: {test_name}")
-        
-        try:
-            # Execute test with timeout context manager
-            with self.runner._timeout_context(self.test_timeout):
-                result = item.runtest()
-            
-            # Record timing
-            duration = time.time() - start_time
+                logger.warning(f"Failed to import CSV timings: {e}")
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_makereport(self, item, call):
+        """Collect per-test timing after each test call phase completes."""
+        outcome = yield
+        if call.when == 'call':
+            report = outcome.get_result()
+            # pytest sets report.duration; fall back to call timestamps if present
+            duration = getattr(report, 'duration', 0) or 0
+            status = 'passed' if report.passed else ('failed' if report.failed else 'skipped')
             with self._lock:
-                self.timings[test_name] = {
+                self.timings[item.nodeid] = {
                     'duration': duration,
-                    'status': 'passed',
-                    'timestamp': time.time()
+                    'status': status,
+                    'timestamp': time.time(),
                 }
-            
-            logger.info(f"Completed test: {test_name} in {duration:.2f}s")
-            return result
-            
-        except TestTimeoutException:
-            duration = time.time() - start_time
-            with self._lock:
-                self.timings[test_name] = {
-                    'duration': duration,
-                    'status': 'timeout',
-                    'timestamp': time.time()
-                }
-            
-            logger.error(f"Test timed out: {test_name} after {duration:.2f}s")
-            pytest.fail(f"Test timed out after {self.test_timeout} seconds")
-            
-        except Exception as e:
-            duration = time.time() - start_time
-            with self._lock:
-                self.timings[test_name] = {
-                    'duration': duration,
-                    'status': 'failed',
-                    'error': str(e),
-                    'timestamp': time.time()
-                }
-            
-            logger.error(f"Test failed: {test_name} after {duration:.2f}s - {e}")
-            raise
+
 
 def _execute_test_with_timeout(test_func, timeout_seconds):
     """Execute a test function with a timeout using threading."""
     result = {'success': False, 'error': None, 'duration': 0}
-    
+
     def run_test():
         try:
             start_time = time.time()
@@ -249,18 +224,18 @@ def _execute_test_with_timeout(test_func, timeout_seconds):
             result['success'] = True
         except Exception as e:
             result['error'] = str(e)
-    
+
     thread = threading.Thread(target=run_test)
     thread.daemon = True
     thread.start()
     thread.join(timeout=timeout_seconds)
-    
+
     if thread.is_alive():
         raise TestTimeoutException(f"Test timed out after {timeout_seconds} seconds")
-    
+
     if not result['success']:
         raise Exception(result['error'])
-    
+
     return result['duration']
 
 def _get_worker_log_prefix(worker_id: int, database_name: str) -> str:
@@ -284,14 +259,14 @@ def _generate_benchmark_json(timings: Dict[str, Any], output_path: str):
     if not timings:
         logger.warning("No timing data available for benchmark output")
         return
-    
+
     # Calculate statistics
     durations = [t['duration'] for t in timings.values() if 'duration' in t]
-    
+
     if not durations:
         logger.warning("No valid duration data for benchmark statistics")
         return
-    
+
     benchmark_data = {
         'summary': {
             'total_tests': len(timings),
@@ -310,10 +285,10 @@ def _generate_benchmark_json(timings: Dict[str, Any], output_path: str):
             'version': '1.0.0'
         }
     }
-    
+
     try:
         with open(output_path, 'w') as f:
             json.dump(benchmark_data, f, indent=2)
         logger.info(f"Benchmark data exported to {output_path}")
     except Exception as e:
-        logger.error(f"Failed to export benchmark data: {e}") 
+        logger.error(f"Failed to export benchmark data: {e}")
