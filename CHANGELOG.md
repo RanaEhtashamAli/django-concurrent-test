@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-06-22
+
+### Fixed
+
+- **Worker connection isolation**: Each worker now gets its own Django connection alias (`dct_worker_N`) instead of sharing `connections['default']`, preventing cross-worker database contamination
+- **Thread safety**: `time_limit()` now skips `signal.alarm` in non-main threads (signals are main-thread only in CPython), eliminating spurious `ValueError` during concurrent runs
+- **Class-level test atomics race**: `AdaptiveChunker` now keeps all tests from the same `TestCase` class on the same worker, preventing `cls_atomics` conflicts on `setUpClass`/`tearDownClass`
+- **Worker count priority**: `DJANGO_TEST_WORKERS` env var now correctly takes precedence over `CONCURRENT_TEST['WORKERS']` in settings, so CI can override without editing settings files
+- **Database isolation verification**: Fixed `SERIAL PRIMARY KEY` (PostgreSQL-only) to `INTEGER PRIMARY KEY`; added `finally` cleanup so the isolation-check table is always dropped
+- **Test suite wrapping**: `run_suite()` is now always called with a proper `TestSuite` object, fixing `TypeError` when a single test was passed as a list
+
+### Changed
+
+- Removed `setup.py` (superseded by `pyproject.toml`)
+- README Quick Start now shows the correct `TEST_RUNNER` setting and `CONCURRENT_TEST` config block
+
 ## [1.0.0] - 2024-01-XX
 
 ### 🎉 First Production Release
