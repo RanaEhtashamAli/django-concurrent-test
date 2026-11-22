@@ -1,6 +1,12 @@
-Django>=3.2,<5.1
-psycopg2-binary>=2.9.0; sys_platform != 'win32'
-psycopg2>=2.9.0; sys_platform == 'win32'
-mysqlclient>=2.1.0
+# Runtime dependencies. Database drivers are deliberately absent: this package
+# goes through Django's connection abstraction and never imports psycopg2 or
+# MySQLdb, and your project already installs the driver it uses. Install them
+# via the extras instead:
+#
+#   pip install django-concurrent-test[postgres]
+#   pip install django-concurrent-test[mysql]
+#
+# Note Django>=3.2 has no upper bound here, matching pyproject.toml.
+Django>=3.2
 pytest>=7.0.0
-pytest-django>=4.5.0 
+psutil>=5.8.0

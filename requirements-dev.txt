@@ -1,5 +1,12 @@
 -r requirements.txt
+
+# Drivers for exercising the PostgreSQL and MySQL cloners locally.
+# mysqlclient needs MySQL C headers and pkg-config.
+psycopg2-binary>=2.9.0
+mysqlclient>=2.1.0
+
 pytest>=7.0.0
+pytest-django>=4.5.0
 pytest-cov>=4.0.0
 pytest-xdist>=3.0.0
 pytest-benchmark>=4.0.0

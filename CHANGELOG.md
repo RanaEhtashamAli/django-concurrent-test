@@ -23,6 +23,25 @@ overrode or called it will need to adjust.
 
 ### Added
 
+- `postgres` and `mysql` installation extras.
+
+### Removed
+
+- **Database drivers are no longer runtime dependencies.** `psycopg2` and
+  `mysqlclient` were declared as hard requirements, so `pip install
+  django-concurrent-test` failed on any machine without MySQL C headers and
+  `pkg-config` -- for every user, including SQLite-only ones:
+
+  ```
+  Exception: Can not find valid pkg-config name.
+  ```
+
+  The package never imports either driver, and the host project already
+  installs the one it uses. Install them with `[postgres]` or `[mysql]` if you
+  want them pulled in. `pytest-django` is also gone: it was never imported.
+
+### Added
+
 - **Production database guard**: the runner now refuses to start when a
   configured database name looks production-like, raising `SecurityException`
   before any database is created. Checks every alias in `DATABASES`, inspecting

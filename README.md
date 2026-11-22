@@ -26,6 +26,20 @@ A production-ready Django package for safe and configurable concurrent testing w
 pip install django-concurrent-test
 ```
 
+That pulls in Django, pytest and psutil, and nothing else. No database driver
+is installed: this package works through Django's connection abstraction and
+never imports `psycopg2` or `MySQLdb`, so your project keeps using whichever
+driver it already has.
+
+If you want one installed alongside it:
+
+```bash
+pip install django-concurrent-test[postgres]   # psycopg2-binary (wheel)
+pip install django-concurrent-test[mysql]      # mysqlclient (needs MySQL C headers)
+```
+
+SQLite needs nothing extra.
+
 ## 🏃‍♂️ Quick Start
 
 ### Basic Usage

@@ -411,3 +411,26 @@ class PackageMetadataTests(TestCase):
                     offenders.append(f"{path.name}:{number}: {line.strip()}")
 
         self.assertEqual(offenders, [], "hardcoded version strings: " + str(offenders))
+
+    def test_database_drivers_are_not_runtime_dependencies(self):
+        """Installing must not require compiling a database driver.
+
+        The package never imports psycopg2 or MySQLdb -- it goes through
+        Django's connection abstraction -- and the host project already
+        installs whichever driver it uses. Declaring them as runtime
+        dependencies made `pip install` fail on any machine without MySQL C
+        headers, for every user including SQLite-only ones.
+        """
+        import re
+        from pathlib import Path
+
+        pyproject = (Path(__file__).resolve().parent.parent / 'pyproject.toml').read_text()
+        runtime = re.search(r'^dependencies = \[(.*?)^\]', pyproject, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(runtime, "no runtime dependencies block found")
+
+        declared = runtime.group(1).lower()
+        for driver in ('psycopg2', 'mysqlclient'):
+            self.assertNotIn(
+                driver, declared,
+                f"{driver} must be an optional extra, not a runtime dependency",
+            )
