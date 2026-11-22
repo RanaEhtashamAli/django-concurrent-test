@@ -80,6 +80,37 @@ def get_env_str(key: str, default: str = '') -> str:
     """Get string environment variable."""
     return get_env_var(key, default, str)
 
+def is_production_database(name: Optional[str]) -> bool:
+    """
+    Report whether a database name looks like production or near-production.
+
+    This is a name heuristic, not a guarantee: it exists to catch an obvious
+    mistake, not to prove a database is disposable.  The ``test`` exemption is
+    checked first, so a name carrying both signals (``prod_test``) counts as a
+    test database -- a predictable rule beats a clever one when the
+    consequence is refusing to run at all.
+
+    Args:
+        name: Database name to inspect; empty and None are not production.
+
+    Returns:
+        True if the name matches a production-like pattern.
+    """
+    if not name:
+        return False
+
+    lowered = str(name).lower()
+
+    # Anything a developer has labelled a test database is exempt; this covers
+    # test_main, myapp_test, ci_test and myapp_testing.
+    if 'test' in lowered:
+        return False
+
+    if lowered.startswith('prod_'):
+        return True
+
+    return any(pattern in lowered for pattern in ('production', 'live', 'staging'))
+
 def validate_environment() -> None:
     """
     Validate the environment for concurrent testing.

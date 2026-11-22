@@ -14,6 +14,7 @@ from django_concurrent_test.exceptions import (
     PermissionException,
 )
 from django_concurrent_test.security import (
+    is_production_database,
     validate_environment,
     validate_database_permissions,
     sanitize_database_name,
@@ -70,6 +71,51 @@ class SecurityValidationTests(TestCase):
 # and is_supported_database(), neither of which has ever existed in this
 # package.  Supported-backend detection lives in db.get_database_cloner and
 # is covered by tests/test_database.py.
+
+
+class ProductionDatabaseDetectionTests(TestCase):
+    """Test production database name detection."""
+
+    def test_prod_prefix(self):
+        self.assertTrue(is_production_database('prod_main'))
+        self.assertTrue(is_production_database('prod_myapp'))
+
+    def test_production_name(self):
+        self.assertTrue(is_production_database('production'))
+        self.assertTrue(is_production_database('production_db'))
+
+    def test_live_name(self):
+        self.assertTrue(is_production_database('live_main'))
+        self.assertTrue(is_production_database('myapp_live'))
+
+    def test_staging_name(self):
+        self.assertTrue(is_production_database('staging_main'))
+        self.assertTrue(is_production_database('myapp_staging'))
+
+    def test_case_insensitive(self):
+        self.assertTrue(is_production_database('PROD_MAIN'))
+        self.assertTrue(is_production_database('Production'))
+
+    def test_test_names_are_exempt(self):
+        self.assertFalse(is_production_database('test_main'))
+        self.assertFalse(is_production_database('dev_test'))
+        self.assertFalse(is_production_database('ci_test'))
+        self.assertFalse(is_production_database('myapp_test'))
+        self.assertFalse(is_production_database('myapp_testing'))
+
+    def test_test_exemption_wins_over_production_pattern(self):
+        # Predictability: the exemption is checked first, so a name carrying
+        # both signals is treated as a test database.
+        self.assertFalse(is_production_database('prod_test'))
+        self.assertFalse(is_production_database('test_production'))
+
+    def test_empty_and_none(self):
+        self.assertFalse(is_production_database(''))
+        self.assertFalse(is_production_database(None))
+
+    def test_ordinary_names(self):
+        self.assertFalse(is_production_database('myapp'))
+        self.assertFalse(is_production_database('scratch_db'))
 
 
 class DatabasePermissionTests(TestCase):
