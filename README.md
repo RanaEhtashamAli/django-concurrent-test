@@ -62,13 +62,16 @@ pytest --concurrent
 pytest --concurrent --workers 4
 
 # Set timeouts
-pytest --concurrent --timeout 300 --test-timeout 60
+pytest --concurrent --timeout 300 --test-timeout 60 --worker-timeout 120
 
 # Export timing data
 pytest --concurrent --export-timings results.json
 
 # Import previous timings and export to CSV
 pytest --concurrent --import-timings results.json --export-timings-csv results.csv
+
+# Import timings from a CSV instead of JSON
+pytest --concurrent --import-timings-csv results.csv
 ```
 
 ## 🔧 Configuration
@@ -90,20 +93,48 @@ export DJANGO_TEST_BENCHMARK=True
 export DJANGO_TEST_ALLOW_PRODUCTION_DB=True
 ```
 
+Every variable the package reads, with its default:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DJANGO_ENABLE_CONCURRENT` | unset | Enables concurrent execution. Accepts `True`, `1` or `yes`. Without this (or `CONCURRENT_TEST['ENABLED']`) tests run sequentially. |
+| `DJANGO_TEST_WORKERS` | auto-detected | Worker count. Takes precedence over `CONCURRENT_TEST['WORKERS']`. |
+| `DJANGO_TEST_TIMEOUT` | `300` | Base timeout in seconds; the other two timeouts derive from it. |
+| `DJANGO_TEST_TIMEOUT_PER_TEST` | `30` | Per-test budget. See [Timeout Management](#timeout-management). |
+| `DJANGO_TEST_TIMEOUT_PER_WORKER` | `DJANGO_TEST_TIMEOUT` | Per-worker budget, used for the "approaching timeout" warning. |
+| `DJANGO_TEST_TIMEOUT_GLOBAL` | `2 x DJANGO_TEST_TIMEOUT` | Hard bound on the whole concurrent run. |
+| `DJANGO_TEST_BENCHMARK` | `False` | Writes the benchmark report. Set to `True`. |
+| `DJANGO_TEST_MAX_RETRIES` | `3` | Retries per worker for retryable failures. |
+| `DJANGO_TEST_RETRY_DELAY` | `1.0` | Seconds before the first retry; grows per attempt. |
+| `DJANGO_TEST_DYNAMIC_SCALING` | `False` | Picks the worker count from CPU and memory. Set to `True`. |
+| `DJANGO_TEST_MIN_WORKERS` | `2` | Floor for dynamic scaling. |
+| `DJANGO_TEST_MAX_WORKERS` | `16` | Ceiling for dynamic scaling. |
+| `DJANGO_TEST_MAX_OPERATIONS` | `1000` | Queries a worker connection serves before it is recycled. |
+| `DJANGO_TEST_HEALTH_CHECK_INTERVAL` | `60` | Seconds between worker connection health checks. |
+| `DJANGO_TEST_ALLOW_PRODUCTION_DB` | `False` | Overrides the production database guard. |
+| `DJANGO_TEST_TELEMETRY` | `False` | Must stay off; setting it is refused. This package collects nothing. |
+
+`DJANGO_DEBUG`, `DJANGO_SECRET_KEY` and `DATABASE_URL` appear in the package's
+environment table but are not read on any code path, so setting them changes
+nothing here.
+
 ### Django Settings
 
 ```python
 # settings.py
 CONCURRENT_TEST = {
     'ENABLED': True,
-    'WORKERS': 4,  # Auto-detected if not set
-    'TIMEOUT': 300,
-    'TEST_TIMEOUT': 60,
-    'WORKER_TIMEOUT': 120,
+    'WORKERS': 4,       # Auto-detected if not set
+    'TIMEOUT': 300,     # Base timeout in seconds
+    'TEST_TIMEOUT': 60, # Per-test budget
     'BENCHMARK': True,
-    'EXPORT_TIMINGS': 'test_timings.json',
 }
 ```
+
+These five keys are the whole of what this setting supports. The per-worker
+and global timeouts are environment-only
+(`DJANGO_TEST_TIMEOUT_PER_WORKER`, `DJANGO_TEST_TIMEOUT_GLOBAL`), and timing
+export is a pytest flag (`--export-timings`), not a setting.
 
 ## 🛡️ Concurrency Safety
 
@@ -454,17 +485,36 @@ runner = ConcurrentTestRunner()
 
 ### Timeout Management
 
-```python
-from django_concurrent_test.exceptions import TestTimeoutException
+Three timeouts apply, from narrowest to widest:
 
-def test_with_timeout():
-    """Test with custom timeout handling."""
-    try:
-        # Run test with timeout
-        result = run_test_with_timeout(test_function, timeout=30)
-        assert result is not None
-    except TestTimeoutException:
-        pytest.fail("Test timed out")
+```bash
+# Per test: a test class exceeding this budget is reported as an error
+export DJANGO_TEST_TIMEOUT_PER_TEST=30
+
+# Per worker: logs a warning as a worker approaches this
+export DJANGO_TEST_TIMEOUT_PER_WORKER=300
+
+# Global: hard bound on the whole run; workers still running are failed
+export DJANGO_TEST_TIMEOUT_GLOBAL=600
+```
+
+Keep them ordered `per-test < per-worker < global`; the runner logs a warning
+if they are not.
+
+**What enforcement actually means here.** Tests run in threads, and Python
+cannot interrupt running code in another thread, so the per-test budget is
+not preemptive: a class that overruns is detected when it finishes and
+reported as an error, which fails the run. The global timeout is the real
+bound — once it expires the runner stops waiting, counts every unfinished
+worker as a failure, and returns. A test wedged in an uninterruptible call
+cannot be killed, so the process may still wait on that thread at exit.
+
+A per-test overrun surfaces through the normal failure count, so no special
+handling is needed in test code:
+
+```bash
+$ DJANGO_TEST_TIMEOUT_PER_TEST=1 python manage.py test
+# [CONCURRENT] SlowTests exceeded its per-test budget (3.00s > 1s)
 ```
 
 ### Database Error Recovery
@@ -495,7 +545,7 @@ pytest --cov=django_concurrent_test tests/
 pytest --concurrent tests/
 ```
 
-### Building Documentation
+### Building and Publishing
 
 ```bash
 # Build package

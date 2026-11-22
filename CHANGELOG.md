@@ -5,6 +5,124 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Production database guard**: the runner now refuses to start when a
+  configured database name looks production-like, raising `SecurityException`
+  before any database is created. Checks every alias in `DATABASES`, inspecting
+  `TEST['NAME']` (the database Django actually creates and destroys) then
+  `NAME`, and skipping `TEST['MIRROR']` aliases. Names are matched as whole
+  words against `prod`, `production`, `live` and `staging`; any word starting
+  `test` exempts the name. Applies to `manage.py test` and `pytest --concurrent`
+  alike. Override with `DJANGO_TEST_ALLOW_PRODUCTION_DB=True`.
+- New public helpers `is_production_database()` and
+  `validate_database_configuration()` in `django_concurrent_test.security`.
+- `generate_template_fingerprint()` in `django_concurrent_test.db`, which the
+  PostgreSQL template path already called but which had never been defined.
+
+### Fixed
+
+- **Errors and timeouts no longer pass as success**: only tests marked
+  `failure` counted toward the failure total, so a worker that errored, timed
+  out, or died mid-class could exit zero. A crash while running a class
+  reported 0 failures; it now reports one per affected test.
+- **Retries actually run**: `WorkerRetryException` was caught by two broad
+  handlers inside `_run_worker_tests` and converted into a result dict, so the
+  retry loop never saw it. Every test timing out previously produced 0
+  failures and 0 retries.
+- **The per-test timeout is enforced**: `signal.alarm` only fires on the main
+  thread, so the limit was inert in every worker. A class exceeding its budget
+  is now reported as an error. (Python cannot preempt a thread, so this is
+  detection, not interruption; the global timeout is the hard bound.)
+- **The global timeout now bounds the run**: `as_completed`'s timeout escaped
+  into the fallback handler, which reran the entire suite sequentially.
+  Unfinished workers are counted as failures and the executor stops waiting.
+- **Results are never silently discarded**: any exception after the tests ran
+  — including from teardown, JUnit output, or metrics — triggered a full
+  sequential rerun whose result replaced the real one. The fallback is now
+  limited to setup failures.
+- **Statuses are per test**: one failure marked every test in its class as
+  failed, and skips were never detected, so `tests_skipped` was always 0.
+- **PostgreSQL cloning worked at all**: worker databases were created from
+  `template0` and then passed to `pg_restore_schema()`, which is not a
+  PostgreSQL function, leaving every worker database without a schema. Now
+  clones via `CREATE DATABASE ... TEMPLATE <template>`.
+- **PostgreSQL batch cloning**: `CREATE DATABASE` was wrapped in
+  `BEGIN`/`COMMIT`, which PostgreSQL forbids. Replaced with per-database
+  creation and a compensating drop on failure.
+- **PostgreSQL templates no longer go stale**: the template cache is
+  per-process, so a fresh run skipped the fingerprint comparison and reused
+  whatever template the previous run left behind — cloning a pre-migration
+  schema. The template name now carries the schema fingerprint. The
+  `datistemplate` flag is no longer set; it required superuser rights and made
+  a stale template impossible to drop.
+- **MySQL cloning worked at all**: `CREATE TABLE ... LIKE ... IGNORE DATA` is
+  not MySQL syntax, so every MySQL clone failed and the run silently fell back
+  to sequential. Its batch path also wrapped `CREATE DATABASE` in a
+  transaction MySQL commits implicitly, leaking databases on partial failure.
+- **Cloners act on their own connection**: `drop_database()` and
+  `database_exists()` used the module-global `connection` rather than
+  `self.connection`. During a concurrent run `connections['default']` is
+  swapped per worker thread, so these could target the wrong database.
+- **Worker aliases are really released**: `clear_connection_pool()` left the
+  `dct_worker_*` aliases registered in `settings.DATABASES`, and the eviction
+  helper tested membership on `connections._connections` — an asgiref `Local`,
+  which is not iterable — so the `TypeError` was swallowed and the cached
+  `DatabaseWrapper` stayed. A reused alias served the database just dropped.
+- **Connection health checks and recycling**: check times were recorded under
+  the database name but read by worker id, so the interval never applied;
+  recycling was unreachable; and `use_connection` held a non-reentrant lock
+  while calling `_recycle_connection`, which takes the same lock.
+- **Timing history survives partial runs**: `_save_timings()` overwrote the
+  cache with only the current run's in-memory view, wiping every test it had
+  not run. Now merged.
+- **`terminate_connections()` recognises SQLite**: it matched vendor
+  `'sqlite3'`, but Django reports `'sqlite'`, so SQLite reached the
+  unsupported-vendor warning.
+- **`reset_test_overrides()` mutates in place** instead of rebinding the module
+  global, which had left anything that imported `_test_overrides` pointing at
+  a stale dict.
+- **`ConcurrentSafetyMiddleware` tolerates a `None` response** rather than
+  raising `TypeError` from its own safety check and masking the real problem.
+- **`sanitize_log_output()` works**: its patterns had no capture group while
+  the replacement referenced `\1`, so every call raised `re.error`.
+- `_fallback_to_sequential()` is now actually called; it was dead code.
+
+### Changed
+
+- `_run_single_test()` returns the `unittest.TestResult` instead of a bool, so
+  callers can tell failures, errors and skips apart.
+- `psutil` and `multiprocessing` are imported at module scope in `runner.py`.
+- `__version__` now matches `pyproject.toml`, enforced by a test. The 1.0.1
+  release had bumped only `pyproject.toml`.
+
+### Documentation
+
+- Documented all 18 environment variables with their defaults; the README had
+  covered 5.
+- Removed `WORKER_TIMEOUT` and `EXPORT_TIMINGS` from the documented
+  `CONCURRENT_TEST` keys — neither was ever read.
+- Rewrote "Timeout Management", which called a `run_test_with_timeout()`
+  function that does not exist, to describe the real three-level hierarchy and
+  what thread-based enforcement can and cannot do.
+- `TRANSITION_GUIDE.md` no longer claims that setting `TEST_RUNNER` alone runs
+  tests concurrently; concurrency is opt-in and the guide never mentioned how
+  to enable it.
+- Documented `--worker-timeout` and `--import-timings-csv`.
+
+### Testing
+
+- Added `tests/settings.py` and `tests/urls.py` and wired `DJANGO_SETTINGS_MODULE`
+  into `pyproject.toml`. The suite previously could not run at all: 186 of 188
+  failures were `ImproperlyConfigured`, and CI had the same gap.
+- Removed tests covering APIs that never existed or a superseded architecture,
+  each with a comment naming its replacement coverage. Several others were
+  self-defeating — patching the function under test, or asserting a log from a
+  method they had mocked out — and now patch dependencies instead.
+- Suite: 11 passing to 271.
+
 ## [1.0.1] - 2026-06-22
 
 ### Fixed

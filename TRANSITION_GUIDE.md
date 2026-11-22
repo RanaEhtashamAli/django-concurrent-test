@@ -18,9 +18,32 @@ echo "django-concurrent-test>=1.0.0" >> requirements.txt
 
 ### 2. Basic Configuration
 
+Setting the runner is not enough on its own: concurrency is opt-in, so that
+installing this package cannot change how an existing suite runs until you
+say so. You need both the runner **and** the enable flag.
+
 ```python
 # settings.py
 TEST_RUNNER = 'django_concurrent_test.runner.ConcurrentTestRunner'
+
+CONCURRENT_TEST = {
+    'ENABLED': True,
+    'WORKERS': 4,  # auto-detected if not set
+}
+```
+
+Or leave settings alone and enable it per run:
+
+```bash
+DJANGO_ENABLE_CONCURRENT=True python manage.py test
+```
+
+With the runner set but neither of those present, your tests run
+sequentially through Django's normal path and the runner logs:
+
+```
+[CONCURRENT] Concurrent testing not enabled. Set DJANGO_ENABLE_CONCURRENT=True
+or CONCURRENT_TEST={'ENABLED': True} in settings.
 ```
 
 ### 3. Run Tests
@@ -33,7 +56,8 @@ python manage.py test
 python manage.py test myapp
 ```
 
-That's it! Your tests will now run concurrently with automatic optimizations.
+That's it — your tests now run concurrently, falling back to sequential
+automatically if the environment cannot support it.
 
 ## Step-by-Step Migration
 

@@ -69,7 +69,7 @@ django_concurrent_test = "django_concurrent_test.pytest_plugin"
 
 [project.urls]
 Homepage = "https://github.com/RanaEhtashamAli/django-concurrent-test"
-Documentation = "https://django-concurrent-test.readthedocs.io"
+Documentation = "https://github.com/RanaEhtashamAli/django-concurrent-test#readme"
 Repository = "https://github.com/RanaEhtashamAli/django-concurrent-test"
 "Bug Tracker" = "https://github.com/RanaEhtashamAli/django-concurrent-test/issues"
 Changelog = "https://github.com/RanaEhtashamAli/django-concurrent-test/blob/main/CHANGELOG.md"

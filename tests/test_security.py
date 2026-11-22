@@ -368,3 +368,26 @@ class WorkerCountTests(TestCase):
 
 if __name__ == '__main__':
     unittest.main() 
+
+class PackageMetadataTests(TestCase):
+    """Keep the declared version in one place."""
+
+    def test_dunder_version_matches_pyproject(self):
+        """__version__ and pyproject.toml must agree.
+
+        They drifted once already: the 1.0.1 release bumped pyproject.toml and
+        left __version__ at 1.0.0, so anything reporting the installed version
+        was wrong.
+        """
+        import re
+        from pathlib import Path
+
+        import django_concurrent_test
+
+        pyproject = Path(__file__).resolve().parent.parent / 'pyproject.toml'
+        declared = re.search(
+            r'^version\s*=\s*"([^"]+)"', pyproject.read_text(), re.MULTILINE
+        )
+
+        self.assertIsNotNone(declared, "no version found in pyproject.toml")
+        self.assertEqual(django_concurrent_test.__version__, declared.group(1))
