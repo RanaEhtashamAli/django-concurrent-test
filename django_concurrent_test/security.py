@@ -13,6 +13,7 @@ import psutil
 from typing import Optional, Dict, Any, List
 from contextlib import contextmanager
 
+from django.conf import settings
 from django.db import connection
 
 from .exceptions import SecurityException, PermissionException
@@ -29,6 +30,7 @@ ENV_VARS = {
     'DEBUG': 'DJANGO_DEBUG',
     'DATABASE_URL': 'DATABASE_URL',
     'SECRET_KEY': 'DJANGO_SECRET_KEY',
+    'ALLOW_PRODUCTION_DB': 'DJANGO_TEST_ALLOW_PRODUCTION_DB',
 }
 
 def get_env_var(key: str, default: Any = None, var_type: type = str) -> Any:
@@ -110,6 +112,64 @@ def is_production_database(name: Optional[str]) -> bool:
         return True
 
     return any(pattern in lowered for pattern in ('production', 'live', 'staging'))
+
+def validate_database_configuration() -> None:
+    """
+    Refuse to run concurrently against a production-like database.
+
+    This runner clones databases and drops them again, so it must only ever be
+    aimed at disposable ones.  Every alias in ``settings.DATABASES`` is
+    checked, ``TEST['NAME']`` first because that is the database Django
+    actually creates and destroys, then ``NAME``, which being production-like
+    means the run is misaimed even though Django would not touch it.
+
+    Aliases configured with ``TEST['MIRROR']`` are skipped: Django neither
+    creates nor destroys a mirrored database.
+
+    Set DJANGO_TEST_ALLOW_PRODUCTION_DB=True to override, which is logged.
+
+    Raises:
+        SecurityException: If a production-like database name is configured.
+    """
+    allow_production = get_env_bool(ENV_VARS['ALLOW_PRODUCTION_DB'], False)
+
+    for alias, config in settings.DATABASES.items():
+        test_config = config.get('TEST') or {}
+
+        # Django does not create or destroy a mirrored database.
+        if test_config.get('MIRROR'):
+            logger.debug(f"Skipping mirrored database alias '{alias}'")
+            continue
+
+        candidates = (
+            ("TEST['NAME']", test_config.get('NAME')),
+            ('NAME', config.get('NAME')),
+        )
+
+        for setting_name, value in candidates:
+            if not is_production_database(value):
+                continue
+
+            description = (
+                f"Production-like database name {value!r} configured as "
+                f"{setting_name} for database alias '{alias}'"
+            )
+
+            if allow_production:
+                logger.warning(
+                    f"{description}; continuing because "
+                    f"{ENV_VARS['ALLOW_PRODUCTION_DB']} is set"
+                )
+                break
+
+            raise SecurityException(
+                f"{description}. Concurrent testing clones and drops "
+                f"databases, so it refuses to run against one. Point the "
+                f"tests at a disposable database, or set "
+                f"{ENV_VARS['ALLOW_PRODUCTION_DB']}=True to override."
+            )
+
+    logger.debug("Database configuration validation passed")
 
 def validate_environment() -> None:
     """

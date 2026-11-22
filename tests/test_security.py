@@ -15,6 +15,7 @@ from django_concurrent_test.exceptions import (
 )
 from django_concurrent_test.security import (
     is_production_database,
+    validate_database_configuration,
     validate_environment,
     validate_database_permissions,
     sanitize_database_name,
@@ -116,6 +117,58 @@ class ProductionDatabaseDetectionTests(TestCase):
     def test_ordinary_names(self):
         self.assertFalse(is_production_database('myapp'))
         self.assertFalse(is_production_database('scratch_db'))
+
+
+class ProductionDatabaseGuardTests(TestCase):
+    """Test the production database guard over settings.DATABASES."""
+
+    def test_test_database_passes(self):
+        with override_settings(DATABASES={'default': {'NAME': 'test_main'}}):
+            validate_database_configuration()
+
+    def test_missing_test_dict_does_not_raise(self):
+        # The common case: no TEST key at all.
+        with override_settings(DATABASES={'default': {'NAME': 'myapp_test'}}):
+            validate_database_configuration()
+
+    def test_production_name_refused(self):
+        with override_settings(DATABASES={'default': {'NAME': 'prod_main'}}):
+            with self.assertRaises(SecurityException) as cm:
+                validate_database_configuration()
+        self.assertIn("Production-like database name", str(cm.exception))
+
+    def test_production_test_name_refused(self):
+        # TEST['NAME'] is the database Django actually creates and destroys.
+        with override_settings(DATABASES={
+            'default': {'NAME': 'test_main', 'TEST': {'NAME': 'production_db'}}
+        }):
+            with self.assertRaises(SecurityException) as cm:
+                validate_database_configuration()
+        self.assertIn("Production-like database name", str(cm.exception))
+        self.assertIn("production_db", str(cm.exception))
+
+    def test_mirror_alias_is_ignored(self):
+        with override_settings(DATABASES={
+            'default': {'NAME': 'test_main'},
+            'replica': {'NAME': 'prod_replica', 'TEST': {'MIRROR': 'default'}},
+        }):
+            validate_database_configuration()
+
+    def test_offending_alias_is_named(self):
+        with override_settings(DATABASES={
+            'default': {'NAME': 'test_main'},
+            'analytics': {'NAME': 'live_warehouse'},
+        }):
+            with self.assertRaises(SecurityException) as cm:
+                validate_database_configuration()
+        self.assertIn("analytics", str(cm.exception))
+
+    def test_override_allows_production(self):
+        with override_settings(DATABASES={'default': {'NAME': 'prod_main'}}):
+            with patch.dict(os.environ, {'DJANGO_TEST_ALLOW_PRODUCTION_DB': 'True'}):
+                with patch('django_concurrent_test.security.logger') as mock_logger:
+                    validate_database_configuration()
+        mock_logger.warning.assert_called()
 
 
 class DatabasePermissionTests(TestCase):
