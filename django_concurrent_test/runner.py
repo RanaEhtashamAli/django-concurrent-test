@@ -11,7 +11,13 @@ import logging
 import threading
 import signal
 import unittest
+import multiprocessing
 import xml.etree.ElementTree as ET
+
+try:
+    import psutil
+except ImportError:  # pragma: no cover - psutil is a declared dependency
+    psutil = None
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
 from typing import Dict, List, Optional, Any, Tuple
@@ -57,16 +63,29 @@ class TestTimeoutError(Exception):
     pass
 
 
+#: Statuses that must make the run fail.  'error' belongs here just as much as
+#: 'failure' — counting only 'failure' let a worker that errored or timed out
+#: exit zero.
+UNSUCCESSFUL_STATUSES = ('failure', 'error')
+
+
+def _count_unsuccessful(test_metrics) -> int:
+    """Count test metrics whose status should fail the run."""
+    return sum(1 for m in test_metrics if m.status in UNSUCCESSFUL_STATUSES)
+
+
 @contextmanager
 def time_limit(seconds):
-    """Context manager for timeout handling.
+    """Best-effort timeout for a block of test code.
 
-    signal.alarm only works in the main thread.  Worker threads skip the
-    signal-based limit — they are already bounded by the ThreadPoolExecutor
-    timeout in _run_concurrent_tests.
+    signal.alarm only fires on the main thread, so this preempts a hung test
+    only when the runner drives tests there (sequential and debug runs).
+    Inside a worker thread nothing can interrupt running Python code, so the
+    block runs to completion and the caller must notice the overrun instead:
+    _run_worker_tests reports a class that blows its budget as an error, and
+    the global timeout in _run_concurrent_tests is the hard bound.
     """
-    import threading as _threading
-    if _threading.current_thread() is not _threading.main_thread():
+    if threading.current_thread() is not threading.main_thread():
         yield
         return
 
@@ -135,10 +154,21 @@ class AdaptiveChunker:
         return {}
     
     def _save_timings(self):
-        """Save current timings to file."""
+        """Save current timings to file.
+
+        Merged over whatever is on disk rather than overwritten: a run covering
+        part of the suite only holds timings for the tests it ran, and writing
+        that straight out would discard every other test's history.
+        """
         try:
+            with self._lock:
+                merged = self._load_timings()
+                merged.update(self.timings)
+                self.timings = merged
+                to_write = dict(merged)
+
             with open(self.timing_file, 'w') as f:
-                json.dump(self.timings, f, indent=2)
+                json.dump(to_write, f, indent=2)
         except Exception as e:
             logger.warning(f"Failed to save test timings: {e}")
     
@@ -166,7 +196,12 @@ class AdaptiveChunker:
         # 1. Flatten into individual TestCase objects
         all_tests = []
         for suite in test_suites:
-            items = list(suite) if isinstance(suite, unittest.TestSuite) else [suite]
+            # A suite may arrive as a TestSuite or as a plain sequence of
+            # tests; anything else is a single test case.
+            if isinstance(suite, (unittest.TestSuite, list, tuple)):
+                items = list(suite)
+            else:
+                items = [suite]
             for test in items:
                 test_id = f"{test.__class__.__module__}.{test.__class__.__name__}.{test._testMethodName}"
                 estimated_time = self.timings.get(test_id, 1.0)
@@ -205,7 +240,12 @@ class ConnectionManager:
     
     def __init__(self):
         self._connections = {}
-        self._connection_stats = defaultdict(lambda: {'operations': 0, 'last_check': 0})
+        # last_check starts at creation time, not 0: a freshly cloned worker
+        # connection has just been opened, and defaulting to 0 made the
+        # interval check always fire, costing a SELECT 1 on every first use.
+        self._connection_stats = defaultdict(
+            lambda: {'operations': 0, 'last_check': time.time()}
+        )
         self._lock = threading.Lock()
         self.max_operations = int(os.environ.get('DJANGO_TEST_MAX_OPERATIONS', 1000))
         self.health_check_interval = int(os.environ.get('DJANGO_TEST_HEALTH_CHECK_INTERVAL', 60))
@@ -214,45 +254,60 @@ class ConnectionManager:
     def use_connection(self, worker_id: int, database_name: str, connection_obj: BaseDatabaseWrapper):
         """Context manager for connection switching with health checks."""
         original_connection = connections['default']
-        
+
         try:
             # Health check before use
             if self._should_check_health(worker_id):
-                self._health_check(connection_obj)
-            
+                self._health_check(connection_obj, worker_id)
+
             # Switch to worker connection
             connections['default'] = connection_obj
-            
+
             yield connection_obj
-            
-            # Update operation count
-            with self._lock:
-                self._connection_stats[worker_id]['operations'] += 1
-                
-                # Recycle connection if needed
-                if self._connection_stats[worker_id]['operations'] >= self.max_operations:
-                    self._recycle_connection(worker_id, connection_obj)
-                    
+
+            self.record_operations(worker_id, connection_obj)
+
         finally:
             # Restore original connection
             connections['default'] = original_connection
-    
+
+    def record_operations(self, worker_id: int, connection_obj: BaseDatabaseWrapper, count: int = 1):
+        """Charge `count` operations to a worker, recycling its connection if due.
+
+        Split out of use_connection so callers that know the real query count
+        can report it: use_connection runs once per worker, so counting one
+        operation per call alone could never reach max_operations.
+        """
+        with self._lock:
+            stats = self._connection_stats[worker_id]
+            stats['operations'] += count
+            needs_recycle = stats['operations'] >= self.max_operations
+
+        # Deliberately outside the lock — _recycle_connection takes the same
+        # non-reentrant lock, so recycling while holding it would deadlock.
+        if needs_recycle:
+            self._recycle_connection(worker_id, connection_obj)
+
     def _should_check_health(self, worker_id: int) -> bool:
         """Check if health check is needed."""
-        current_time = time.time()
-        last_check = self._connection_stats[worker_id]['last_check']
-        return (current_time - last_check) > self.health_check_interval
-    
-    def _health_check(self, connection_obj: BaseDatabaseWrapper):
+        with self._lock:
+            last_check = self._connection_stats[worker_id]['last_check']
+        return (time.time() - last_check) > self.health_check_interval
+
+    def _health_check(self, connection_obj: BaseDatabaseWrapper, worker_id: Optional[int] = None):
         """Perform connection health check."""
         try:
             with connection_obj.cursor() as cursor:
                 cursor.execute("SELECT 1")
                 cursor.fetchone()
-            
-            with self._lock:
-                self._connection_stats[connection_obj.settings_dict.get('NAME', 'unknown')]['last_check'] = time.time()
-                
+
+            # Record against the worker id, which is what _should_check_health
+            # reads.  Keying this by database name instead meant last_check was
+            # never updated and the interval was effectively ignored.
+            if worker_id is not None:
+                with self._lock:
+                    self._connection_stats[worker_id]['last_check'] = time.time()
+
         except Exception as e:
             logger.warning(f"Connection health check failed: {e}")
             raise WorkerRetryException(f"Connection health check failed: {e}")
@@ -488,6 +543,7 @@ class ConcurrentTestRunner(DiscoverRunner):
         self.worker_results = {}
         self.test_metrics = []
         self.worker_metrics = []
+        self._total_test_count = 0
 
         # Thread safety
         self._lock = threading.Lock()
@@ -516,13 +572,14 @@ class ConcurrentTestRunner(DiscoverRunner):
             int: Number of failures
         """
         self.start_time = time.time()
+        tests_started = False
 
         if not self._is_concurrent_enabled():
             logger.info(
                 "[CONCURRENT] Concurrent testing not enabled. "
                 "Set DJANGO_ENABLE_CONCURRENT=True or CONCURRENT_TEST={'ENABLED': True} in settings."
             )
-            return super().run_tests(test_labels, **kwargs)
+            return self._fallback_to_sequential(test_labels, **kwargs)
 
         try:
             check_telemetry_disabled()
@@ -541,10 +598,13 @@ class ConcurrentTestRunner(DiscoverRunner):
 
             if len(chunks) <= 1:
                 logger.info("[CONCURRENT] Too few tests for parallelism, running sequentially")
-                return super().run_tests(test_labels, **kwargs)
+                return self._fallback_to_sequential(test_labels, **kwargs)
 
             actual_workers = len(chunks)
             total_tests = sum(len(c) for c in chunks)
+            # Remembered so the benchmark report does not re-discover the
+            # whole suite just to count it.
+            self._total_test_count = total_tests
             logger.info(f"[CONCURRENT] Distributing {total_tests} tests across {actual_workers} workers")
 
             # 2. Create and migrate the test database (Django's standard flow)
@@ -568,23 +628,32 @@ class ConcurrentTestRunner(DiscoverRunner):
                                 f"[CONCURRENT] Database isolation check skipped: {iso_err}"
                             )
 
-                    # 5. Run tests concurrently
+                    # 5. Run tests concurrently.  Past this point the tests
+                    # have actually run, so their result is the only honest
+                    # answer — never rerun the suite.
+                    tests_started = True
                     failures = self._run_concurrent_tests(chunks, worker_connections)
 
-                    # 6. Reports
-                    if self.benchmark:
-                        self._generate_benchmark_report()
-                    if self.junit_reporter:
-                        self.junit_reporter.generate_report()
-                    self._log_prometheus_metrics()
+                    # 6. Reports.  Reporting is cosmetic: a broken JUnit path
+                    # or metrics bug must not discard real test results.
+                    try:
+                        if self.benchmark:
+                            self._generate_benchmark_report()
+                        if self.junit_reporter:
+                            self.junit_reporter.generate_report()
+                        self._log_prometheus_metrics()
 
-                    self.end_time = time.time()
-                    total_time = self.end_time - self.start_time
-                    speedup = self._calculate_speedup_estimate()
-                    logger.info(
-                        f"[CONCURRENT] Finished in {total_time:.2f}s across {actual_workers} workers."
-                        + (f" {speedup}" if speedup else "")
-                    )
+                        self.end_time = time.time()
+                        total_time = self.end_time - self.start_time
+                        speedup = self._calculate_speedup_estimate()
+                        logger.info(
+                            f"[CONCURRENT] Finished in {total_time:.2f}s across {actual_workers} workers."
+                            + (f" {speedup}" if speedup else "")
+                        )
+                    except Exception as report_error:
+                        logger.warning(
+                            f"[CONCURRENT] Failed to generate reports: {report_error}"
+                        )
 
                     return failures
 
@@ -595,14 +664,30 @@ class ConcurrentTestRunner(DiscoverRunner):
                 # Restore original DB name in case worker connection setup changed it
                 if _original_db_name is not None:
                     connection.settings_dict['NAME'] = _original_db_name
-                self.teardown_databases(old_config)
+                # Teardown runs in a finally, so an exception here would
+                # replace the return value above with a sequential rerun.
+                try:
+                    self.teardown_databases(old_config)
+                except Exception as teardown_error:
+                    logger.warning(
+                        f"[CONCURRENT] Failed to teardown test databases: {teardown_error}"
+                    )
 
         except Exception as e:
+            if tests_started:
+                # Setting up concurrency can fall back safely; finishing it
+                # cannot.  Rerunning here would double-run every test and
+                # report the second run's result.
+                logger.error(
+                    f"[CONCURRENT] Error after tests had already run "
+                    f"({type(e).__name__}: {e}); not falling back to sequential"
+                )
+                raise
             logger.warning(
-                f"[CONCURRENT] Error during concurrent execution ({type(e).__name__}: {e}), "
+                f"[CONCURRENT] Error during concurrent setup ({type(e).__name__}: {e}), "
                 "falling back to sequential"
             )
-            return super().run_tests(test_labels, **kwargs)
+            return self._fallback_to_sequential(test_labels, **kwargs)
 
     def split_suites(self, test_labels):
         """
@@ -658,8 +743,6 @@ class ConcurrentTestRunner(DiscoverRunner):
             int: Optimal number of workers
         """
         try:
-            import multiprocessing
-            
             # Get available CPU cores
             cpu_count = multiprocessing.cpu_count()
             
@@ -697,9 +780,11 @@ class ConcurrentTestRunner(DiscoverRunner):
         Returns:
             int: Memory-safe number of workers
         """
+        if psutil is None:
+            logger.warning("[CONCURRENT] psutil not available, skipping memory-based scaling")
+            return self.max_workers
+
         try:
-            import psutil
-            
             # Get available memory in GB
             memory = psutil.virtual_memory()
             available_gb = memory.available / (1024 ** 3)
@@ -760,8 +845,13 @@ class ConcurrentTestRunner(DiscoverRunner):
             int: Number of failures
         """
         failures = 0
-        
-        with ThreadPoolExecutor(max_workers=self.worker_count) as executor:
+        timed_out = False
+
+        # Not a `with` block: ThreadPoolExecutor.__exit__ always joins every
+        # worker, which would undo the global timeout by blocking on exactly
+        # the thread that blew it.  Shutdown is handled explicitly below.
+        executor = ThreadPoolExecutor(max_workers=self.worker_count)
+        try:
             # Submit test suites to workers
             futures = {}
             for i, suite in enumerate(test_suites):
@@ -775,57 +865,76 @@ class ConcurrentTestRunner(DiscoverRunner):
                         i
                     )
                     futures[future] = i
-            
+
+            pending = set(futures)
+
             # Collect results
-            for future in as_completed(futures, timeout=self.timeout):
-                worker_id = futures[future]
-                try:
-                    result = future.result()
-                    with self._lock:
-                        self.worker_results[worker_id] = result
-                        failures += result.get('failures', 0)
-                        
-                        # Record worker metrics
-                        if 'metrics' in result:
-                            self.worker_metrics.append(result['metrics'])
-                            self.prometheus_metrics.record_worker_metrics(result['metrics'])
-                        
-                        # Record test metrics
-                        if 'test_metrics' in result:
-                            for test_metric in result['test_metrics']:
-                                self.test_metrics.append(test_metric)
-                                self.prometheus_metrics.record_test_metrics(test_metric)
-                                
-                                # Update adaptive chunker
-                                self.adaptive_chunker.update_timing(
-                                    test_metric.test_id, 
-                                    test_metric.duration
-                                )
-                                
-                                # Add to JUnit reporter
-                                if self.junit_reporter:
-                                    self.junit_reporter.add_test_result(
-                                        test_metric.test_id,
-                                        test_metric.status,
-                                        test_metric.duration,
-                                        test_metric.error_message,
-                                        test_metric.worker_id
-                                    )
-                        
-                except TimeoutError:
-                    logger.error(f"[CONCURRENT] Worker {worker_id} timed out")
+            try:
+                for future in as_completed(futures, timeout=self.global_timeout):
+                    pending.discard(future)
+                    worker_id = futures[future]
+                    try:
+                        failures += self._collect_worker_result(worker_id, future.result())
+                    except Exception as e:
+                        logger.error(f"[CONCURRENT] Worker {worker_id} failed: {e}")
+                        self._handle_worker_error(worker_id, str(e))
+                        failures += 1
+
+            except TimeoutError:
+                # as_completed raises once the global budget is spent.  Count
+                # every worker still running as a failure instead of letting
+                # this escape to run_tests, which used to rerun the whole
+                # suite sequentially.
+                timed_out = True
+                logger.error(
+                    f"[CONCURRENT] Global timeout of {self.global_timeout}s reached with "
+                    f"{len(pending)} worker(s) still running"
+                )
+                for future in pending:
+                    worker_id = futures[future]
                     self._handle_worker_timeout(worker_id)
                     failures += 1
-                    
-                except Exception as e:
-                    logger.error(f"[CONCURRENT] Worker {worker_id} failed: {e}")
-                    self._handle_worker_error(worker_id, str(e))
-                    failures += 1
-        
+                    future.cancel()
+        finally:
+            # Python cannot kill a running thread, so on timeout stop waiting
+            # rather than hanging here. Unstarted work is cancelled.
+            executor.shutdown(wait=not timed_out, cancel_futures=True)
+
         # Save updated timings
         self.adaptive_chunker._save_timings()
-        
+
         return failures
+
+    def _collect_worker_result(self, worker_id, result) -> int:
+        """Record one worker's result and metrics, returning its failure count."""
+        with self._lock:
+            self.worker_results[worker_id] = result
+
+            if 'metrics' in result:
+                self.worker_metrics.append(result['metrics'])
+                self.prometheus_metrics.record_worker_metrics(result['metrics'])
+
+            for test_metric in result.get('test_metrics', []):
+                self.test_metrics.append(test_metric)
+                self.prometheus_metrics.record_test_metrics(test_metric)
+
+                # Update adaptive chunker
+                self.adaptive_chunker.update_timing(
+                    test_metric.test_id,
+                    test_metric.duration
+                )
+
+                # Add to JUnit reporter
+                if self.junit_reporter:
+                    self.junit_reporter.add_test_result(
+                        test_metric.test_id,
+                        test_metric.status,
+                        test_metric.duration,
+                        test_metric.error_message,
+                        test_metric.worker_id
+                    )
+
+            return result.get('failures', 0)
     
     def _run_worker_tests_with_retry(self, test_suite, database_name, worker_connection, worker_id):
         """
@@ -942,6 +1051,25 @@ class ConcurrentTestRunner(DiscoverRunner):
                         test_end = time.time()
                         class_duration = test_end - test_start
 
+                        statuses = self._statuses_from_result(class_result, class_tests)
+
+                        # A worker thread cannot be preempted by the signal
+                        # based per-test limit, so catch the overrun here and
+                        # fail the run rather than passing it off as success.
+                        class_budget = self.test_timeout * max(len(class_tests), 1)
+                        if class_duration > class_budget:
+                            logger.error(
+                                f"[CONCURRENT] {test_class.__name__} exceeded its "
+                                f"per-test budget ({class_duration:.2f}s > {class_budget}s)"
+                            )
+                            for test in class_tests:
+                                if statuses[test][0] == 'success':
+                                    statuses[test] = (
+                                        'error',
+                                        f"Exceeded per-test timeout budget "
+                                        f"({class_duration:.2f}s > {class_budget}s)",
+                                    )
+
                         queries = len(cap.captured_queries)
                         query_time = sum(float(q.get('time', 0)) for q in cap.captured_queries)
                         writes = sum(
@@ -955,11 +1083,18 @@ class ConcurrentTestRunner(DiscoverRunner):
                         total_writes += writes
                         total_reads += reads
 
+                        # Charge the real query count so connection recycling
+                        # can actually be reached.
+                        self.connection_manager.record_operations(
+                            worker_id, worker_conn, queries
+                        )
+
                         # Record one metric entry per test in the class
                         per_test_duration = class_duration / max(len(class_tests), 1)
                         per_test_queries = queries // max(len(class_tests), 1)
                         for test in class_tests:
                             test_id = f"{test.__class__.__module__}.{test.__class__.__name__}.{test._testMethodName}"
+                            status, error_info = statuses[test]
                             test_metric = TestMetrics(
                                 test_id=test_id,
                                 duration=per_test_duration,
@@ -968,10 +1103,16 @@ class ConcurrentTestRunner(DiscoverRunner):
                                 writes=writes // max(len(class_tests), 1),
                                 reads=reads // max(len(class_tests), 1),
                                 memory_usage=self._get_memory_usage(),
-                                status='success' if class_result else 'failure',
+                                status=status,
+                                error_message=str(error_info) if error_info else None,
                                 worker_id=worker_id
                             )
                             test_metrics.append(test_metric)
+
+                    except WorkerRetryException:
+                        # Must escape the broad handler below, or the retry
+                        # mechanism in _run_worker_tests_with_retry never sees it.
+                        raise
 
                     except Exception as e:
                         connection_errors += 1
@@ -1003,7 +1144,7 @@ class ConcurrentTestRunner(DiscoverRunner):
                 start_time=start_time,
                 end_time=end_time,
                 tests_run=len(test_suite),
-                tests_failed=sum(1 for m in test_metrics if m.status == 'failure'),
+                tests_failed=_count_unsuccessful(test_metrics),
                 tests_skipped=sum(1 for m in test_metrics if m.status == 'skip'),
                 total_queries=total_queries,
                 total_query_time=total_query_time,
@@ -1026,7 +1167,7 @@ class ConcurrentTestRunner(DiscoverRunner):
             )
 
             return {
-                'failures': sum(1 for m in test_metrics if m.status == 'failure'),
+                'failures': _count_unsuccessful(test_metrics),
                 'duration': end_time - start_time,
                 'db_operations': total_queries,
                 'db_errors': connection_errors,
@@ -1034,6 +1175,11 @@ class ConcurrentTestRunner(DiscoverRunner):
                 'test_metrics': test_metrics,
                 'metrics': worker_metrics
             }
+
+        except WorkerRetryException:
+            # Retryable failures belong to _run_worker_tests_with_retry.
+            # Swallowing them here into a result dict disabled every retry.
+            raise
 
         except Exception as e:
             logger.error(f"[CONCURRENT] Worker {worker_id} error: {e}")
@@ -1068,8 +1214,9 @@ class ConcurrentTestRunner(DiscoverRunner):
         """Run a TestSuite (or single test) using its worker DB connection.
 
         Returns:
-            True  — all tests passed (or were skipped)
-            False — at least one test failed or errored
+            unittest.TestResult — so callers can tell failures, errors and
+            skips apart.  Returning a bare bool here used to collapse all
+            three into "not success", which hid errors from the failure count.
         """
         suite = (
             suite_or_test
@@ -1080,23 +1227,65 @@ class ConcurrentTestRunner(DiscoverRunner):
         try:
             connections['default'] = worker_connection
             with time_limit(self.test_timeout):
-                result = self.run_suite(suite)
-                return result.wasSuccessful()
+                return self.run_suite(suite)
         except TestTimeoutError as e:
             logger.error(f"Test timed out: {e}")
             raise WorkerRetryException(f"Test execution timed out: {e}")
         finally:
             connections['default'] = original_connection
+
+    @staticmethod
+    def _statuses_from_result(result, class_tests):
+        """Map each test of a class to its (status, error_message) outcome.
+
+        Statuses are 'success', 'failure', 'error' or 'skip'.  Entries that
+        match no test in the class — a setUpClass/tearDownClass or module
+        level error, which unittest records against an _ErrorHolder — would
+        otherwise be dropped, so they mark the whole class as errored.
+        """
+        by_id = {}
+        for bucket, status in (
+            (getattr(result, 'errors', None) or [], 'error'),
+            (getattr(result, 'failures', None) or [], 'failure'),
+            (getattr(result, 'skipped', None) or [], 'skip'),
+        ):
+            for test, info in bucket:
+                try:
+                    test_id = test.id()
+                except Exception:
+                    test_id = str(test)
+                by_id.setdefault(test_id, (status, info))
+
+        statuses = {}
+        matched = set()
+        for test in class_tests:
+            outcome = by_id.get(test.id())
+            if outcome is None:
+                statuses[test] = ('success', None)
+            else:
+                statuses[test] = outcome
+                matched.add(test.id())
+
+        orphan_errors = [
+            info for test_id, (status, info) in by_id.items()
+            if test_id not in matched and status in ('failure', 'error')
+        ]
+        if orphan_errors:
+            message = '; '.join(str(info) for info in orphan_errors)
+            for test in class_tests:
+                if statuses[test][0] == 'success':
+                    statuses[test] = ('error', message)
+
+        return statuses
     
     def _get_memory_usage(self) -> float:
         """Get current memory usage in MB."""
-        try:
-            import psutil
-            process = psutil.Process()
-            return process.memory_info().rss / 1024 / 1024  # Convert to MB
-        except ImportError:
+        if psutil is None:
             logger.warning("psutil not installed, memory metrics disabled")
             return 0.0
+        try:
+            process = psutil.Process()
+            return process.memory_info().rss / 1024 / 1024  # Convert to MB
         except Exception as e:
             logger.warning(f"Failed to get memory usage: {e}")
             return 0.0
@@ -1167,8 +1356,9 @@ class ConcurrentTestRunner(DiscoverRunner):
         self.end_time = time.time()
         total_duration = self.end_time - self.start_time
         
-        # Calculate statistics
-        total_tests = sum(len(suite) for suite in self.split_suites([]))
+        # Counted during run_tests.  Re-discovering the suite here ignored the
+        # test labels the caller passed and could throw mid-report.
+        total_tests = self._total_test_count
         total_workers = len(self.worker_results)
         
         if total_workers == 0:

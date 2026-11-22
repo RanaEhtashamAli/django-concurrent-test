@@ -7,6 +7,43 @@ import os
 import tempfile
 from unittest.mock import Mock, patch
 
+from django.test.runner import DiscoverRunner
+
+
+@pytest.fixture(autouse=True)
+def restore_middleware_overrides():
+    """Keep middleware test overrides from leaking between tests.
+
+    django_concurrent_test.middleware keeps its overrides in a module-level
+    dict.  Tests that call set_test_override() mutate that shared state, and
+    several do not restore it, so whichever test ran first silently changed the
+    defaults seen by later tests.
+    """
+    from django_concurrent_test.middleware import _test_overrides
+
+    snapshot = _test_overrides.copy()
+    try:
+        yield
+    finally:
+        _test_overrides.clear()
+        _test_overrides.update(snapshot)
+
+
+@pytest.fixture(autouse=True)
+def neutralize_global_test_environment():
+    """Stop runner tests from toggling Django's global test environment.
+
+    Several tests drive ConcurrentTestRunner.run_tests() for real.  That calls
+    DiscoverRunner.setup_test_environment(), but pytest-django has already set
+    the environment up for the whole session, and Django raises
+    "setup_test_environment() was already called" on the second call.  The
+    runner's own behaviour is what these tests assert on, so the global
+    environment toggling is stubbed out here.
+    """
+    with patch.object(DiscoverRunner, 'setup_test_environment'), \
+            patch.object(DiscoverRunner, 'teardown_test_environment'):
+        yield
+
 
 @pytest.fixture
 def mock_env(monkeypatch):

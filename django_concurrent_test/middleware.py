@@ -17,12 +17,15 @@ from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
-# Runtime configuration for testing overrides
-_test_overrides = {
+# Defaults for the runtime testing overrides below.
+_DEFAULT_TEST_OVERRIDES = {
     'delay_range': (0.1, 0.5),  # (min, max) seconds
     'probability': 0.3,  # 30% chance of delay
     'enabled': True
 }
+
+# Runtime configuration for testing overrides
+_test_overrides = dict(_DEFAULT_TEST_OVERRIDES)
 
 def set_test_override(key: str, value: Any) -> None:
     """
@@ -53,12 +56,11 @@ def get_test_override(key: str, default: Any = None) -> Any:
 
 def reset_test_overrides() -> None:
     """Reset all test overrides to default values."""
-    global _test_overrides
-    _test_overrides = {
-        'delay_range': (0.1, 0.5),
-        'probability': 0.3,
-        'enabled': True
-    }
+    # Mutated in place rather than rebound: anything that imported
+    # _test_overrides directly would otherwise keep pointing at the old dict
+    # and silently diverge from what get/set_test_override now read.
+    _test_overrides.clear()
+    _test_overrides.update(_DEFAULT_TEST_OVERRIDES)
     logger.info("Test overrides reset to defaults")
 
 def auto_register_middleware() -> List[str]:
@@ -188,6 +190,16 @@ class ConcurrentSafetyMiddleware:
             request: The processed request
             response: The generated response
         """
+        # An upstream middleware or view can hand back None.  These checks are
+        # diagnostics, so they pass that through rather than raising a
+        # TypeError of their own that would hide the real problem.
+        if response is None:
+            logger.debug(
+                f"No response object for request #{request.concurrent_request_id}; "
+                "skipping response safety checks"
+            )
+            return
+
         # Check for session modifications
         if hasattr(request, 'session') and request.session.modified:
             logger.warning(f"Session modified in request #{request.concurrent_request_id}")

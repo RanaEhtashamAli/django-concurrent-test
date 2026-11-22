@@ -56,3 +56,5 @@ config.local.*
 # === AI-generated planning/summary docs ===
 *_SUMMARY.md
 PRODUCTION_READINESS.md
+# === Adaptive chunker timing cache (written to the working directory) ===
+test_timings.json

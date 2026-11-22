@@ -25,6 +25,7 @@ from django_concurrent_test.runner import (
     JUnitReporter,
     PrometheusMetrics,
 )
+from tests.test_runner import make_tests_from_two_classes
 from django_concurrent_test.exceptions import (
     WorkerRetryException,
     DatabaseTemplateException,
@@ -244,9 +245,11 @@ class ConnectionManagerTestCase(TestCase):
     def setUp(self):
         """Set up test environment."""
         self.manager = ConnectionManager()
-        self.mock_connection = Mock()
+        # MagicMock, not Mock: the health check runs `with conn.cursor()`, and
+        # only MagicMock supports the context manager protocol.
+        self.mock_connection = MagicMock()
         self.mock_connection.settings_dict = {'NAME': 'test_db'}
-    
+
     def test_use_connection_context_manager(self):
         """Test connection context manager."""
         original_connection = connections['default']
@@ -447,9 +450,12 @@ class PrometheusMetricsTestCase(TestCase):
         self.assertEqual(summary['worker_retries'], 1)
 
 
+# Concurrency is opt-in; without this the runner short-circuits to the
+# sequential path and the orchestration below is never exercised.
+@override_settings(CONCURRENT_TEST={'ENABLED': True})
 class EnhancedConcurrentTestRunnerTestCase(TestCase):
     """Test the enhanced ConcurrentTestRunner."""
-    
+
     def setUp(self):
         """Set up test environment."""
         self.runner = ConcurrentTestRunner()
@@ -469,13 +475,17 @@ class EnhancedConcurrentTestRunnerTestCase(TestCase):
             1: ('test_db_1', Mock())
         }
         
-        # Mock test suites
-        test_suites = [[Mock(), Mock()], [Mock()]]
-        
-        with patch.object(self.runner, 'split_suites', return_value=test_suites):
-            with patch.object(self.runner, '_run_concurrent_tests', return_value=0):
-                result = self.runner.run_tests(['test_app'])
-        
+        # Two distinct classes, so chunking can fill two workers: every test of
+        # a class lands on one worker, so Mocks (which all share a class) would
+        # collapse into a single chunk and take the sequential path.
+        test_suites = make_tests_from_two_classes()
+
+        with patch.object(self.runner, 'split_suites', return_value=test_suites), \
+                patch.object(self.runner, 'setup_databases', return_value=[]), \
+                patch.object(self.runner, 'teardown_databases'), \
+                patch.object(self.runner, '_run_concurrent_tests', return_value=0):
+            result = self.runner.run_tests(['test_app'])
+
         self.assertEqual(result, 0)
         mock_validate.assert_called_once()
         mock_check_telemetry.assert_called_once()
@@ -496,60 +506,11 @@ class EnhancedConcurrentTestRunnerTestCase(TestCase):
         self.assertEqual(result, 1)
         mock_fallback.assert_called_once()
     
-    def test_template_exists_postgresql(self):
-        """Test template existence check for PostgreSQL."""
-        with patch.object(connection, 'vendor', 'postgresql'):
-            with patch.object(connection, 'cursor') as mock_cursor:
-                mock_cursor.return_value.__enter__.return_value.fetchone.return_value = [1]
-                
-                result = self.runner._template_exists()
-                
-                self.assertTrue(result)
-                mock_cursor.return_value.__enter__.return_value.execute.assert_called_once()
-    
-    def test_template_exists_mysql(self):
-        """Test template existence check for MySQL."""
-        with patch.object(connection, 'vendor', 'mysql'):
-            with patch.object(connection, 'cursor') as mock_cursor:
-                mock_cursor.return_value.__enter__.return_value.fetchone.return_value = [1]
-                
-                result = self.runner._template_exists()
-                
-                self.assertTrue(result)
-                mock_cursor.return_value.__enter__.return_value.execute.assert_called_once()
-    
-    def test_template_exists_not_found(self):
-        """Test template existence check when template doesn't exist."""
-        with patch.object(connection, 'vendor', 'postgresql'):
-            with patch.object(connection, 'cursor') as mock_cursor:
-                mock_cursor.return_value.__enter__.return_value.fetchone.return_value = None
-                
-                result = self.runner._template_exists()
-                
-                self.assertFalse(result)
-    
-    @patch('django_concurrent_test.runner.setup_test_databases_with_connections')
-    def test_clone_from_template(self, mock_setup):
-        """Test cloning from existing template."""
-        mock_setup.return_value = {0: ('test_db_0', Mock())}
-        
-        result = self.runner._clone_from_template()
-        
-        self.assertEqual(result, {0: ('test_db_0', Mock())})
-        mock_setup.assert_called_once_with(self.runner.worker_count)
-    
-    @patch('django_concurrent_test.runner.setup_test_databases_with_connections')
-    def test_create_new_template(self, mock_setup):
-        """Test creating new template."""
-        mock_setup.return_value = {0: ('test_db_0', Mock())}
-        
-        with patch.object(connection, 'cursor') as mock_cursor:
-            with patch.object(connection, 'vendor', 'postgresql'):
-                result = self.runner._create_new_template()
-        
-        self.assertEqual(result, {0: ('test_db_0', Mock())})
-        mock_setup.assert_called_once_with(self.runner.worker_count)
-    
+    # The _template_exists / _clone_from_template / _create_new_template
+    # tests were removed: commit 29050bd moved all template handling into
+    # db.py's cloners, and those runner methods no longer exist.  Template
+    # behaviour is covered by tests/test_database_optimizations.py.
+
     def test_get_memory_usage_with_psutil(self):
         """Test memory usage with psutil available."""
         with patch('django_concurrent_test.runner.psutil') as mock_psutil:
@@ -622,12 +583,13 @@ class EnhancedConcurrentTestRunnerTestCase(TestCase):
             )
         ]
         
-        # Capture output
-        with patch('builtins.print') as mock_print:
+        # The report is written through the logger, not print, so that it
+        # honours the host project's logging configuration.
+        self.runner._total_test_count = 2
+        with patch('django_concurrent_test.runner.logger') as mock_logger:
             self.runner._generate_benchmark_report()
-        
-        # Should have called print multiple times for the report
-        self.assertGreater(mock_print.call_count, 10)
+
+        self.assertGreater(mock_logger.info.call_count, 10)
     
     def test_log_prometheus_metrics(self):
         """Test logging Prometheus metrics."""
@@ -647,6 +609,7 @@ class EnhancedConcurrentTestRunnerTestCase(TestCase):
         self.assertGreater(mock_log.call_count, 0)
 
 
+@override_settings(CONCURRENT_TEST={'ENABLED': True})
 class IntegrationTestCase(TestCase):
     """Integration tests for the enhanced runner."""
     
@@ -666,15 +629,19 @@ class IntegrationTestCase(TestCase):
             1: ('test_db_1', Mock())
         }
         
-        # Create runner with JUnit output
-        runner = ConcurrentTestRunner(junitxml='test-results.xml')
+        # Create runner with JUnit output, written somewhere temporary so the
+        # test does not drop an artifact in the repo.
+        junit_path = os.path.join(tempfile.mkdtemp(), 'test-results.xml')
+        runner = ConcurrentTestRunner(junitxml=junit_path)
         
-        # Mock test suites
-        test_suites = [[Mock(), Mock()], [Mock()]]
-        
-        with patch.object(runner, 'split_suites', return_value=test_suites):
-            with patch.object(runner, '_run_concurrent_tests', return_value=0):
-                result = runner.run_tests(['test_app'])
+        # Two distinct classes so chunking can fill two workers.
+        test_suites = make_tests_from_two_classes()
+
+        with patch.object(runner, 'split_suites', return_value=test_suites), \
+                patch.object(runner, 'setup_databases', return_value=[]), \
+                patch.object(runner, 'teardown_databases'), \
+                patch.object(runner, '_run_concurrent_tests', return_value=0):
+            result = runner.run_tests(['test_app'])
         
         self.assertEqual(result, 0)
         

@@ -14,6 +14,7 @@ import unittest
 import threading
 import time
 from unittest.mock import patch, MagicMock, call
+from django.conf import settings
 from django.test import TestCase, override_settings
 from django.db import connection, connections
 
@@ -45,9 +46,16 @@ class TemplateCachingTests(TestCase):
     def setUp(self):
         """Set up test environment."""
         # Clear template cache
-        from django_concurrent_test.db import _template_cache, _template_cache_lock
+        from django_concurrent_test.db import (
+            _template_cache,
+            _template_cache_lock,
+            _template_fingerprints,
+        )
         with _template_cache_lock:
             _template_cache.clear()
+            # A stale fingerprint would force a template refresh and break the
+            # "second call reuses the template" assertions below.
+            _template_fingerprints.clear()
     
     @patch('django_concurrent_test.db.connection')
     def test_postgresql_template_caching(self, mock_connection):
@@ -60,16 +68,18 @@ class TemplateCachingTests(TestCase):
         
         cloner = PostgreSQLCloner(mock_connection)
         
-        # Mock database operations
+        # Mock database operations.  fetchall must return a real sequence so
+        # the schema fingerprint is stable across both calls.
         mock_cursor = MagicMock()
+        mock_cursor.fetchall.return_value = [('table1', 'col1', 'integer')]
         mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
-        
-        # Mock database existence checks
-        cloner.database_exists = MagicMock(side_effect=lambda name: name == 'test_main_template')
-        
+
+        # The template does not exist yet, so the first call must create it.
+        cloner.database_exists = MagicMock(return_value=False)
+
         # First call should create template
         cloner._ensure_template_database()
-        
+
         # Verify template creation was called
         mock_cursor.execute.assert_any_call(
             "CREATE DATABASE test_main_template "
@@ -103,13 +113,13 @@ class TemplateCachingTests(TestCase):
         mock_cursor = MagicMock()
         mock_cursor.fetchall.return_value = [['table1'], ['table2']]
         mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
-        
-        # Mock database existence checks
-        cloner.database_exists = MagicMock(side_effect=lambda name: name == 'test_main_template')
-        
+
+        # The template does not exist yet, so the first call must create it.
+        cloner.database_exists = MagicMock(return_value=False)
+
         # First call should create template
         cloner._ensure_template_database()
-        
+
         # Verify template creation was called
         mock_cursor.execute.assert_any_call("CREATE DATABASE test_main_template")
         mock_cursor.execute.assert_any_call(
@@ -156,19 +166,21 @@ class BatchOperationsTests(TestCase):
         worker_ids = [0, 1, 2]
         result = cloner.clone_databases_batch(worker_ids)
         
-        # Verify transaction was used
-        mock_cursor.execute.assert_any_call("BEGIN")
-        mock_cursor.execute.assert_any_call("COMMIT")
-        
+        # PostgreSQL rejects CREATE DATABASE inside a transaction block, so
+        # the batch must NOT be wrapped in BEGIN/COMMIT.
+        executed = [str(c) for c in mock_cursor.execute.call_args_list]
+        self.assertNotIn("call('BEGIN')", executed)
+        self.assertNotIn("call('COMMIT')", executed)
+
         # Verify databases were created
         expected_names = ['test_main_worker_0', 'test_main_worker_1', 'test_main_worker_2']
         self.assertEqual(result, expected_names)
-        
-        # Verify each database creation
+
+        # Verify each database creation clones from the template
         for db_name in expected_names:
             mock_cursor.execute.assert_any_call(
                 f"CREATE DATABASE {db_name} "
-                f"TEMPLATE template0"
+                f"TEMPLATE test_main_template"
             )
     
     @patch('django_concurrent_test.db.connection')
@@ -210,6 +222,27 @@ class BatchOperationsTests(TestCase):
             mock_cursor.execute.assert_any_call(f"CREATE DATABASE {db_name}")
 
 
+def _fake_connection_registry(worker_ids):
+    """Build a stand-in for django.db.connections covering the given workers.
+
+    get_worker_connection registers a new Django alias per worker.  Doing that
+    for real inside a TestCase leaves the alias in settings.DATABASES while
+    Django's test-database blocker is installed, which then fails unrelated
+    tests, so these tests swap the registry out instead.
+    """
+    default = MagicMock()
+    default.settings_dict = {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': 'base_db',
+    }
+    registry = {'default': default}
+    for worker_id in worker_ids:
+        wrapper = MagicMock()
+        wrapper.alias = f'dct_worker_{worker_id}'
+        registry[f'dct_worker_{worker_id}'] = wrapper
+    return registry
+
+
 class ThreadSafetyTests(TestCase):
     """Test thread-safe connection handling."""
     
@@ -232,46 +265,71 @@ class ThreadSafetyTests(TestCase):
         self.assertEqual(result, mock_connection)
         mock_connection.ensure_connection.assert_called_once()
     
-    @patch('django_concurrent_test.db.get_thread_safe_connection')
-    def test_get_worker_connection(self, mock_get_connection):
-        """Test worker connection creation and caching."""
-        mock_connection = MagicMock()
-        mock_connection.settings_dict = {'NAME': 'test_db'}
-        mock_get_connection.return_value = mock_connection
-        
-        # Test creating new connection
-        result = get_worker_connection(1, 'test_worker_1')
-        
-        self.assertEqual(result, mock_connection)
-        self.assertEqual(mock_connection.settings_dict['NAME'], 'test_worker_1')
-        
-        # Test retrieving cached connection
-        result2 = get_worker_connection(1, 'test_worker_1')
-        self.assertEqual(result2, mock_connection)
-        
-        # Verify connection was cached
-        pool_stats = get_connection_pool_stats()
-        self.assertIn('1_test_worker_1_default', pool_stats['connection_keys'])
+    def test_get_worker_connection(self):
+        """Test worker connection creation and caching.
+
+        Each worker gets its own Django alias (dct_worker_N) rather than a
+        copy of the default connection, so that workers never share a
+        DatabaseWrapper.  The registry is patched so the alias registration
+        does not leak into settings.DATABASES for the rest of the suite.
+        """
+        clear_connection_pool()
+        self.addCleanup(clear_connection_pool)
+
+        default_wrapper = MagicMock()
+        default_wrapper.settings_dict = {
+            'ENGINE': 'django.db.backends.sqlite3',
+            'NAME': 'base_db',
+        }
+        worker_wrapper = MagicMock()
+        worker_wrapper.alias = 'dct_worker_1'
+        registry = {'default': default_wrapper, 'dct_worker_1': worker_wrapper}
+
+        with patch('django_concurrent_test.db.connections', registry), \
+                patch.dict(settings.DATABASES, {}, clear=False):
+            result = get_worker_connection(1, 'test_worker_1')
+
+            self.assertIs(result, worker_wrapper)
+            worker_wrapper.ensure_connection.assert_called_once()
+            self.assertEqual(
+                settings.DATABASES['dct_worker_1']['NAME'], 'test_worker_1'
+            )
+
+            # Test retrieving cached connection — same object, not a new one.
+            result2 = get_worker_connection(1, 'test_worker_1')
+            self.assertIs(result2, worker_wrapper)
+
+            # Verify connection was cached
+            pool_stats = get_connection_pool_stats()
+            self.assertIn('1_test_worker_1_default', pool_stats['connection_keys'])
     
     def test_connection_pool_thread_safety(self):
         """Test connection pool thread safety."""
         results = []
         errors = []
         
+        clear_connection_pool()
+        self.addCleanup(clear_connection_pool)
+
+        # One shared fake registry, patched for the whole test: registering
+        # real Django aliases mid-TestCase breaks Django's blocker bookkeeping.
+        registry = _fake_connection_registry(range(5))
+        patcher = patch('django_concurrent_test.db.connections', registry)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        settings_patcher = patch.dict(settings.DATABASES, {}, clear=False)
+        settings_patcher.start()
+        self.addCleanup(settings_patcher.stop)
+
         def worker_operation(worker_id):
             try:
-                with patch('django_concurrent_test.db.get_thread_safe_connection') as mock_get:
-                    mock_connection = MagicMock()
-                    mock_connection.settings_dict = {'NAME': 'test_db'}
-                    mock_get.return_value = mock_connection
-                    
-                    # Create worker connection
-                    conn = get_worker_connection(worker_id, f'test_worker_{worker_id}')
-                    results.append((worker_id, conn))
-                    
-                    # Close worker connection
-                    close_worker_connection(worker_id, f'test_worker_{worker_id}')
-                    
+                # Create worker connection
+                conn = get_worker_connection(worker_id, f'test_worker_{worker_id}')
+                results.append((worker_id, conn))
+
+                # Close worker connection
+                close_worker_connection(worker_id, f'test_worker_{worker_id}')
+
             except Exception as e:
                 errors.append((worker_id, e))
         
@@ -296,25 +354,29 @@ class ThreadSafetyTests(TestCase):
     
     def test_clear_connection_pool(self):
         """Test connection pool clearing."""
-        # Create some connections
-        with patch('django_concurrent_test.db.get_thread_safe_connection') as mock_get:
-            mock_connection = MagicMock()
-            mock_connection.settings_dict = {'NAME': 'test_db'}
-            mock_get.return_value = mock_connection
-            
+        clear_connection_pool()
+        self.addCleanup(clear_connection_pool)
+
+        # Patch the registry so no real Django alias is registered: adding one
+        # while a TestCase is running corrupts Django's test-database blocker
+        # bookkeeping for every later test.
+        registry = _fake_connection_registry([1, 2])
+
+        with patch('django_concurrent_test.db.connections', registry), \
+                patch.dict(settings.DATABASES, {}, clear=False):
             get_worker_connection(1, 'test_worker_1')
             get_worker_connection(2, 'test_worker_2')
-        
-        # Verify connections exist
-        pool_stats = get_connection_pool_stats()
-        self.assertEqual(pool_stats['total_connections'], 2)
-        
-        # Clear pool
-        clear_connection_pool()
-        
-        # Verify pool is empty
-        pool_stats = get_connection_pool_stats()
-        self.assertEqual(pool_stats['total_connections'], 0)
+
+            # Verify connections exist
+            pool_stats = get_connection_pool_stats()
+            self.assertEqual(pool_stats['total_connections'], 2)
+
+            # Clear pool
+            clear_connection_pool()
+
+            # Verify pool is empty
+            pool_stats = get_connection_pool_stats()
+            self.assertEqual(pool_stats['total_connections'], 0)
 
 
 class DatabaseIsolationTests(TestCase):
@@ -347,9 +409,10 @@ class DatabaseIsolationTests(TestCase):
         
         # Verify test table was created and cleaned up
         mock_cursor1.execute.assert_any_call(
-            "CREATE TABLE IF NOT EXISTS isolation_test"
+            "CREATE TABLE IF NOT EXISTS dct_isolation_test "
+            "(id INTEGER PRIMARY KEY, worker_id INTEGER, test_data TEXT)"
         )
-        mock_cursor1.execute.assert_any_call("DROP TABLE IF EXISTS isolation_test")
+        mock_cursor1.execute.assert_any_call("DROP TABLE IF EXISTS dct_isolation_test")
     
     @patch('django_concurrent_test.db.connection')
     def test_verify_database_isolation_failure(self, mock_connection):
@@ -415,8 +478,11 @@ class SetupTeardownTests(TestCase):
     @patch('django_concurrent_test.db.validate_database_permissions')
     def test_setup_test_databases_individual(self, mock_validate, mock_get_cloner):
         """Test setup test databases with individual operations."""
-        # Mock cloner without batch support
+        # Mock cloner without batch support.  A bare MagicMock answers
+        # hasattr() for every name, so the batch attribute must be removed for
+        # setup_test_databases to take the individual-cloning path.
         mock_cloner = MagicMock()
+        del mock_cloner.clone_databases_batch
         mock_cloner.clone_database.side_effect = ['test_worker_0', 'test_worker_1']
         mock_get_cloner.return_value = mock_cloner
         

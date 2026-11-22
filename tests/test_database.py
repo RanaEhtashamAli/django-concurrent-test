@@ -4,6 +4,7 @@ Database tests for django-concurrent-test package.
 
 import unittest
 from unittest.mock import patch, MagicMock, call
+from django.conf import settings
 from django.test import TestCase, override_settings
 
 from django_concurrent_test.exceptions import (
@@ -12,9 +13,11 @@ from django_concurrent_test.exceptions import (
     PermissionException,
 )
 from django_concurrent_test.db import (
+    clear_connection_pool,
     DatabaseCloner,
     PostgreSQLCloner,
     MySQLCloner,
+    SQLiteCloner,
     get_database_cloner,
     worker_database,
     setup_test_databases,
@@ -60,16 +63,20 @@ class PostgreSQLClonerTests(TestCase):
         
         mock_cursor = MagicMock()
         self.mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
-        
+
         # Mock database exists check
         self.cloner.database_exists = MagicMock(return_value=False)
-        
+        self.cloner._ensure_template_database = MagicMock()
+        self.cloner._template_db_name = 'test_main_template'
+
         result = self.cloner.clone_database(1)
-        
+
         self.assertEqual(result, 'test_main_worker_1')
+        # Cloned directly from the template database: Postgres copies the
+        # schema itself, no helper function involved.
         mock_cursor.execute.assert_called_with(
             "CREATE DATABASE test_main_worker_1 "
-            "TEMPLATE test_main WITH OWNER test_user NO DATA"
+            "TEMPLATE test_main_template"
         )
     
     @patch('django_concurrent_test.db.get_safe_worker_database_name')
@@ -97,12 +104,16 @@ class PostgreSQLClonerTests(TestCase):
         mock_cursor = MagicMock()
         mock_cursor.execute.side_effect = Exception("Database error")
         self.mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
-        
+
         self.cloner.database_exists = MagicMock(return_value=False)
-        
+        # Template setup is a separate step with its own error message; stub it
+        # so this asserts on the clone failure itself.
+        self.cloner._ensure_template_database = MagicMock()
+        self.cloner._template_db_name = 'test_main_template'
+
         with self.assertRaises(DatabaseCloneException) as cm:
             self.cloner.clone_database(1)
-        
+
         self.assertIn("Failed to clone PostgreSQL database", str(cm.exception))
     
     def test_drop_database_success(self):
@@ -184,19 +195,29 @@ class MySQLClonerTests(TestCase):
         mock_cursor = MagicMock()
         mock_cursor.fetchall.return_value = [['table1'], ['table2']]
         self.mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
-        
+
         # Mock database exists check
         self.cloner.database_exists = MagicMock(return_value=False)
-        
+        # Template setup issues its own queries; stub it so the assertions
+        # below describe the clone itself.
+        self.cloner._ensure_template_database = MagicMock()
+        self.cloner._template_db_name = 'test_main_template'
+
         result = self.cloner.clone_database(1)
-        
+
         self.assertEqual(result, 'test_main_worker_1')
-        
+
         # Check that create database and table commands were executed
-        calls = mock_cursor.execute.call_args_list
-        self.assertIn("CREATE DATABASE test_main_worker_1", str(calls[0]))
-        self.assertIn("CREATE TABLE test_main_worker_1.table1", str(calls[1]))
-        self.assertIn("CREATE TABLE test_main_worker_1.table2", str(calls[2]))
+        executed = [str(c) for c in mock_cursor.execute.call_args_list]
+        self.assertIn("CREATE DATABASE test_main_worker_1", executed[0])
+        self.assertTrue(
+            any("CREATE TABLE test_main_worker_1.table1" in c for c in executed),
+            executed,
+        )
+        self.assertTrue(
+            any("CREATE TABLE test_main_worker_1.table2" in c for c in executed),
+            executed,
+        )
     
     @patch('django_concurrent_test.db.get_safe_worker_database_name')
     def test_clone_database_exists(self, mock_get_name):
@@ -309,19 +330,56 @@ class DatabaseClonerFactoryTests(TestCase):
         self.assertIsInstance(cloner, MySQLCloner)
         self.assertEqual(cloner.vendor, 'mysql')
     
+    def test_get_database_cloner_sqlite(self):
+        """Test getting SQLite cloner."""
+        mock_connection = MagicMock()
+        mock_connection.vendor = 'sqlite'
+
+        cloner = get_database_cloner(mock_connection)
+
+        self.assertIsInstance(cloner, SQLiteCloner)
+        self.assertEqual(cloner.vendor, 'sqlite')
+
     def test_get_database_cloner_unsupported(self):
         """Test getting cloner for unsupported database."""
         mock_connection = MagicMock()
-        mock_connection.vendor = 'sqlite'
-        
+        mock_connection.vendor = 'oracle'
+
         with self.assertRaises(UnsupportedDatabase) as cm:
             get_database_cloner(mock_connection)
-        
+
         self.assertIn("not supported", str(cm.exception))
 
 
 class WorkerDatabaseContextTests(TestCase):
     """Test worker database context manager."""
+
+    def setUp(self):
+        """Swap out the connection registry.
+
+        worker_database registers a Django alias per worker via
+        get_worker_connection.  Doing that for real inside a TestCase leaves
+        the alias in settings.DATABASES while Django's test-database blocker
+        is installed, which then fails unrelated tests.
+        """
+        clear_connection_pool()
+        self.addCleanup(clear_connection_pool)
+
+        default = MagicMock()
+        default.settings_dict = {
+            'ENGINE': 'django.db.backends.sqlite3',
+            'NAME': 'base_db',
+        }
+        worker = MagicMock()
+        worker.alias = 'dct_worker_1'
+        registry = {'default': default, 'dct_worker_1': worker}
+
+        patcher = patch('django_concurrent_test.db.connections', registry)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        settings_patcher = patch.dict(settings.DATABASES, {}, clear=False)
+        settings_patcher.start()
+        self.addCleanup(settings_patcher.stop)
     
     @patch('django_concurrent_test.db.get_database_cloner')
     def test_worker_database_success(self, mock_get_cloner):
@@ -333,8 +391,9 @@ class WorkerDatabaseContextTests(TestCase):
         
         mock_connection = MagicMock()
         
-        with worker_database(1, mock_connection) as db_name:
+        with worker_database(1, mock_connection) as (db_name, worker_conn):
             self.assertEqual(db_name, 'test_worker_1')
+            self.assertIsNotNone(worker_conn)
         
         # Check that database was cloned and dropped
         mock_cloner.clone_database.assert_called_with(1)
@@ -368,50 +427,69 @@ class WorkerDatabaseContextTests(TestCase):
         mock_connection = MagicMock()
         
         # Should not raise exception, just log warning
-        with worker_database(1, mock_connection) as db_name:
+        with worker_database(1, mock_connection) as (db_name, _worker_conn):
             self.assertEqual(db_name, 'test_worker_1')
 
 
 class DatabaseSetupTeardownTests(TestCase):
     """Test database setup and teardown functions."""
     
-    @patch('django_concurrent_test.db.setup_test_databases')
+    # These patch the cloner the functions build, not the functions
+    # themselves: patching the function under test only rebinds the module
+    # attribute, leaving the imported name — and so the assertions — inert.
+
+    @patch('django_concurrent_test.db.get_database_cloner')
     @patch('django_concurrent_test.db.validate_database_permissions')
-    def test_setup_test_databases_success(self, mock_validate, mock_setup):
+    def test_setup_test_databases_success(self, mock_validate, mock_get_cloner):
         """Test successful test database setup."""
-        mock_setup.return_value = ['test_worker_0', 'test_worker_1']
-        
+        mock_cloner = MagicMock()
+        mock_cloner.clone_databases_batch.return_value = ['test_worker_0', 'test_worker_1']
+        mock_get_cloner.return_value = mock_cloner
+
         result = setup_test_databases(2)
-        
+
         self.assertEqual(result, ['test_worker_0', 'test_worker_1'])
         mock_validate.assert_called_once()
-        mock_setup.assert_called_with(2)
-    
-    @patch('django_concurrent_test.db.setup_test_databases')
+        mock_cloner.clone_databases_batch.assert_called_with([0, 1])
+
+    @patch('django_concurrent_test.db.get_database_cloner')
     @patch('django_concurrent_test.db.validate_database_permissions')
-    def test_setup_test_databases_failure(self, mock_validate, mock_setup):
+    def test_setup_test_databases_failure(self, mock_validate, mock_get_cloner):
         """Test test database setup failure."""
-        mock_setup.side_effect = Exception("Setup failed")
-        
+        mock_cloner = MagicMock()
+        mock_cloner.clone_databases_batch.side_effect = Exception("Setup failed")
+        mock_get_cloner.return_value = mock_cloner
+
         with self.assertRaises(DatabaseCloneException) as cm:
             setup_test_databases(2)
-        
+
         self.assertIn("Failed to setup test databases", str(cm.exception))
-    
-    @patch('django_concurrent_test.db.teardown_test_databases')
-    def test_teardown_test_databases_success(self, mock_teardown):
+
+    @patch('django_concurrent_test.db.get_connection_pool_stats')
+    @patch('django_concurrent_test.db.get_database_cloner')
+    def test_teardown_test_databases_success(self, mock_get_cloner, mock_pool_stats):
         """Test successful test database teardown."""
-        database_names = ['test_worker_0', 'test_worker_1']
-        
-        teardown_test_databases(database_names)
-        
-        mock_teardown.assert_called_with(database_names)
-    
-    @patch('django_concurrent_test.db.teardown_test_databases')
-    def test_teardown_test_databases_failure(self, mock_teardown):
+        mock_pool_stats.return_value = {'connection_keys': []}
+        mock_cloner = MagicMock()
+        mock_cloner.database_exists.return_value = True
+        mock_get_cloner.return_value = mock_cloner
+
+        teardown_test_databases(['test_worker_0', 'test_worker_1'])
+
+        mock_cloner.drop_database.assert_has_calls(
+            [call('test_worker_0'), call('test_worker_1')]
+        )
+
+    @patch('django_concurrent_test.db.get_connection_pool_stats')
+    @patch('django_concurrent_test.db.get_database_cloner')
+    def test_teardown_test_databases_failure(self, mock_get_cloner, mock_pool_stats):
         """Test test database teardown with failure."""
-        mock_teardown.side_effect = Exception("Teardown failed")
-        
+        mock_pool_stats.return_value = {'connection_keys': []}
+        mock_cloner = MagicMock()
+        mock_cloner.database_exists.return_value = True
+        mock_cloner.drop_database.side_effect = Exception("Teardown failed")
+        mock_get_cloner.return_value = mock_cloner
+
         # Should not raise exception, just log warning
         teardown_test_databases(['test_worker_0'])
 
@@ -419,19 +497,24 @@ class DatabaseSetupTeardownTests(TestCase):
 class DatabaseReadyTests(TestCase):
     """Test database ready checking."""
     
+    @patch('django_concurrent_test.db.get_thread_safe_connection')
     @patch('django_concurrent_test.db.get_database_cloner')
-    def test_wait_for_database_ready_success(self, mock_get_cloner):
+    def test_wait_for_database_ready_success(self, mock_get_cloner, mock_get_conn):
         """Test successful database ready check."""
         mock_cloner = MagicMock()
         mock_cloner.database_exists.return_value = True
         mock_get_cloner.return_value = mock_cloner
-        
+
         mock_connection = MagicMock()
+        mock_connection.settings_dict = {'NAME': 'placeholder'}
         mock_cursor = MagicMock()
         mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
-        
+        # The probe connection comes from get_thread_safe_connection; without
+        # patching it this test opened a real one and the mock went unused.
+        mock_get_conn.return_value = mock_connection
+
         result = wait_for_database_ready('test_db', timeout=1)
-        
+
         self.assertTrue(result)
         mock_cloner.database_exists.assert_called_with('test_db')
         mock_cursor.execute.assert_called_with("SELECT 1")
@@ -450,19 +533,22 @@ class DatabaseReadyTests(TestCase):
         
         self.assertIn("not ready within", str(cm.exception))
     
+    @patch('django_concurrent_test.db.get_thread_safe_connection')
     @patch('django_concurrent_test.db.get_database_cloner')
-    def test_wait_for_database_ready_connection_failure(self, mock_get_cloner):
+    def test_wait_for_database_ready_connection_failure(self, mock_get_cloner, mock_get_conn):
         """Test database ready check with connection failure."""
         mock_cloner = MagicMock()
         mock_cloner.database_exists.return_value = True
         mock_get_cloner.return_value = mock_cloner
-        
+
         mock_connection = MagicMock()
+        mock_connection.settings_dict = {'NAME': 'placeholder'}
         mock_connection.cursor.side_effect = Exception("Connection failed")
-        
+        mock_get_conn.return_value = mock_connection
+
         with self.assertRaises(DatabaseCloneException) as cm:
             wait_for_database_ready('test_db', timeout=0.1)
-        
+
         self.assertIn("not ready within", str(cm.exception))
 
 

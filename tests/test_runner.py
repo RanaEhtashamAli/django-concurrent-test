@@ -3,6 +3,8 @@ Tests for the ConcurrentTestRunner class.
 """
 
 import os
+import threading
+import time
 import unittest
 from unittest.mock import patch, MagicMock, call
 from django.test import TestCase, override_settings
@@ -14,6 +16,35 @@ from django_concurrent_test.exceptions import (
     DatabaseTemplateException,
 )
 from django_concurrent_test.runner import ConcurrentTestRunner
+
+
+class _SampleTestsA(unittest.TestCase):
+    def test_one(self):
+        pass
+
+    def test_two(self):
+        pass
+
+
+class _SampleTestsB(unittest.TestCase):
+    def test_one(self):
+        pass
+
+    def test_two(self):
+        pass
+
+
+def make_tests_from_two_classes():
+    """Return real test instances drawn from two distinct TestCase classes.
+
+    The chunker keeps every test of a class on one worker, so test doubles that
+    share a class (such as MagicMock) can never be split across workers.
+    """
+    loader = unittest.TestLoader()
+    return (
+        list(loader.loadTestsFromTestCase(_SampleTestsA))
+        + list(loader.loadTestsFromTestCase(_SampleTestsB))
+    )
 
 
 class ConcurrentTestRunnerTests(TestCase):
@@ -69,251 +100,198 @@ class ConcurrentTestRunnerTests(TestCase):
             self.assertTrue(runner.benchmark)
     
     def test_split_suites_no_labels(self):
-        """Test splitting test suites with no labels."""
+        """split_suites discovers every test when given no labels.
+
+        Splitting tests across workers is AdaptiveChunker.chunk_tests' job
+        (it keeps each TestCase class on one worker); split_suites only
+        flattens discovery into individual tests.
+        """
         with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
             mock_get_workers.return_value = 2
-            
+
             runner = ConcurrentTestRunner()
-            
-            # Mock build_suite to return a list of test cases
+
             mock_suite = [MagicMock() for _ in range(10)]
             runner.build_suite = MagicMock(return_value=mock_suite)
-            
-            suites = runner.split_suites([])
-            
-            self.assertEqual(len(suites), 2)
-            self.assertEqual(len(suites[0]), 5)
-            self.assertEqual(len(suites[1]), 5)
-    
+
+            tests = runner.split_suites([])
+
+            self.assertEqual(len(tests), 10)
+            runner.build_suite.assert_called_once_with()
+
     def test_split_suites_with_labels(self):
-        """Test splitting test suites with specific labels."""
+        """split_suites passes the given labels through to build_suite."""
         with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
             mock_get_workers.return_value = 2
-            
+
             runner = ConcurrentTestRunner()
-            
-            # Mock build_suite to return a list of test cases
+
             mock_suite = [MagicMock() for _ in range(6)]
             runner.build_suite = MagicMock(return_value=mock_suite)
-            
-            suites = runner.split_suites(['app1', 'app2'])
-            
-            self.assertEqual(len(suites), 2)
-            self.assertEqual(len(suites[0]), 3)
-            self.assertEqual(len(suites[1]), 3)
+
+            tests = runner.split_suites(['app1', 'app2'])
+
+            self.assertEqual(len(tests), 6)
             runner.build_suite.assert_called_with(['app1', 'app2'])
-    
-    def test_split_suites_single_worker(self):
-        """Test splitting test suites with single worker."""
-        with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
-            mock_get_workers.return_value = 1
-            
-            runner = ConcurrentTestRunner()
-            
-            # Mock build_suite to return a list of test cases
-            mock_suite = [MagicMock() for _ in range(5)]
-            runner.build_suite = MagicMock(return_value=mock_suite)
-            
-            suites = runner.split_suites([])
-            
-            self.assertEqual(len(suites), 1)
-            self.assertEqual(len(suites[0]), 5)
-    
+
     def test_split_suites_empty_suite(self):
-        """Test splitting test suites with empty suite."""
+        """split_suites returns nothing when discovery finds nothing."""
         with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
             mock_get_workers.return_value = 2
-            
+
             runner = ConcurrentTestRunner()
-            
-            # Mock build_suite to return empty list
             runner.build_suite = MagicMock(return_value=[])
-            
-            suites = runner.split_suites([])
-            
-            self.assertEqual(len(suites), 1)
-            self.assertEqual(len(suites[0]), 0)
-    
-    @patch('django_concurrent_test.runner.setup_test_databases')
-    def test_setup_databases_success(self, mock_setup):
-        """Test successful database setup."""
-        mock_setup.return_value = ['test_worker_0', 'test_worker_1']
-        
+
+            tests = runner.split_suites([])
+
+            self.assertEqual(tests, [])
+
+    @patch('django_concurrent_test.runner.setup_test_databases_with_connections')
+    def test_clone_databases_for_workers_success(self, mock_setup):
+        """Worker databases are cloned once the test database exists."""
+        expected = {0: ('test_worker_0', MagicMock()), 1: ('test_worker_1', MagicMock())}
+        mock_setup.return_value = expected
+
         with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
             mock_get_workers.return_value = 2
-            
+
             runner = ConcurrentTestRunner()
-            
-            result = runner._setup_databases()
-            
-            self.assertEqual(result, ['test_worker_0', 'test_worker_1'])
+
+            result = runner._clone_databases_for_workers(2)
+
+            self.assertEqual(result, expected)
             mock_setup.assert_called_with(2)
-    
-    @patch('django_concurrent_test.runner.setup_test_databases')
-    def test_setup_databases_failure(self, mock_setup):
-        """Test database setup failure."""
+
+    @patch('django_concurrent_test.runner.setup_test_databases_with_connections')
+    def test_clone_databases_for_workers_failure(self, mock_setup):
+        """A cloning failure is surfaced as DatabaseTemplateException."""
         mock_setup.side_effect = Exception("Setup failed")
-        
+
         with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
             mock_get_workers.return_value = 2
-            
+
             runner = ConcurrentTestRunner()
-            
+
             with self.assertRaises(DatabaseTemplateException) as cm:
-                runner._setup_databases()
-            
-            self.assertIn("Failed to setup test databases", str(cm.exception))
-    
-    @patch('django_concurrent_test.runner.teardown_test_databases')
-    def test_teardown_databases_success(self, mock_teardown):
-        """Test successful database teardown."""
+                runner._clone_databases_for_workers(2)
+
+            self.assertIn("Failed to clone test databases", str(cm.exception))
+
+    @patch('django_concurrent_test.runner.clear_connection_pool')
+    @patch('django_concurrent_test.runner.teardown_test_databases_with_connections')
+    def test_teardown_databases_success(self, mock_teardown, mock_clear_pool):
+        """Teardown drops the worker databases and clears the pool."""
         with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
             mock_get_workers.return_value = 2
-            
+
             runner = ConcurrentTestRunner()
-            
-            database_names = ['test_worker_0', 'test_worker_1']
-            runner._teardown_databases(database_names)
-            
-            mock_teardown.assert_called_with(database_names)
-    
-    @patch('django_concurrent_test.runner.teardown_test_databases')
-    def test_teardown_databases_failure(self, mock_teardown):
-        """Test database teardown with failure."""
+
+            worker_connections = {0: ('test_worker_0', MagicMock())}
+            runner._teardown_databases(worker_connections)
+
+            mock_teardown.assert_called_with(worker_connections)
+            mock_clear_pool.assert_called_once()
+
+    @patch('django_concurrent_test.runner.clear_connection_pool')
+    @patch('django_concurrent_test.runner.teardown_test_databases_with_connections')
+    def test_teardown_databases_failure(self, mock_teardown, mock_clear_pool):
+        """A teardown failure is logged, never raised."""
         mock_teardown.side_effect = Exception("Teardown failed")
-        
+
         with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
             mock_get_workers.return_value = 2
-            
+
             runner = ConcurrentTestRunner()
-            
+
             # Should not raise exception, just log warning
-            database_names = ['test_worker_0', 'test_worker_1']
-            runner._teardown_databases(database_names)
-    
-    @patch('django_concurrent_test.runner.ThreadPoolExecutor')
-    def test_run_concurrent_tests_success(self, mock_executor):
-        """Test successful concurrent test execution."""
+            runner._teardown_databases({0: ('test_worker_0', MagicMock())})
+
+    def test_run_concurrent_tests_success(self):
+        """Failures reported by each worker are summed."""
         with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
             mock_get_workers.return_value = 2
-            
+
             runner = ConcurrentTestRunner()
-            
-            # Mock executor context manager
-            mock_executor_instance = MagicMock()
-            mock_executor.return_value.__enter__.return_value = mock_executor_instance
-            
-            # Mock futures
-            mock_future1 = MagicMock()
-            mock_future2 = MagicMock()
-            mock_future1.result.return_value = {'failures': 0, 'db_operations': 1, 'db_errors': 0}
-            mock_future2.result.return_value = {'failures': 1, 'db_operations': 1, 'db_errors': 0}
-            
-            mock_executor_instance.submit.side_effect = [mock_future1, mock_future2]
-            mock_executor_instance.as_completed.return_value = [mock_future1, mock_future2]
-            
-            test_suites = [[MagicMock()], [MagicMock()]]
-            database_names = ['test_worker_0', 'test_worker_1']
-            
-            result = runner._run_concurrent_tests(test_suites, database_names)
-            
+            runner._run_worker_tests_with_retry = MagicMock(side_effect=[
+                {'failures': 0, 'test_metrics': []},
+                {'failures': 1, 'test_metrics': []},
+            ])
+
+            chunks = [[MagicMock()], [MagicMock()]]
+            worker_connections = {
+                0: ('test_worker_0', MagicMock()),
+                1: ('test_worker_1', MagicMock()),
+            }
+
+            result = runner._run_concurrent_tests(chunks, worker_connections)
+
             self.assertEqual(result, 1)  # Total failures
-            self.assertEqual(runner.database_operations, 2)
-            self.assertEqual(runner.database_errors, 0)
-    
-    @patch('django_concurrent_test.runner.ThreadPoolExecutor')
-    def test_run_concurrent_tests_timeout(self, mock_executor):
-        """Test concurrent test execution with timeout."""
+            self.assertEqual(len(runner.worker_results), 2)
+
+    def test_run_concurrent_tests_timeout(self):
+        """A worker still running at the global timeout counts as a failure."""
         with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
             mock_get_workers.return_value = 2
-            
+
             runner = ConcurrentTestRunner()
-            
-            # Mock executor context manager
-            mock_executor_instance = MagicMock()
-            mock_executor.return_value.__enter__.return_value = mock_executor_instance
-            
-            # Mock futures with timeout
-            mock_future = MagicMock()
-            mock_future.result.side_effect = TimeoutError("Worker timeout")
-            
-            mock_executor_instance.submit.return_value = mock_future
-            mock_executor_instance.as_completed.return_value = [mock_future]
-            
-            test_suites = [[MagicMock()]]
-            database_names = ['test_worker_0']
-            
-            result = runner._run_concurrent_tests(test_suites, database_names)
-            
+            runner.global_timeout = 1
+
+            started = threading.Event()
+
+            def never_finishes(*args, **kwargs):
+                started.set()
+                time.sleep(30)
+                return {'failures': 0, 'test_metrics': []}
+
+            runner._run_worker_tests_with_retry = MagicMock(side_effect=never_finishes)
+
+            result = runner._run_concurrent_tests(
+                [[MagicMock()]], {0: ('test_worker_0', MagicMock())}
+            )
+
+            self.assertTrue(started.is_set())
             self.assertEqual(result, 1)  # Timeout counts as failure
-            self.assertEqual(runner.database_errors, 1)
-    
-    @patch('django_concurrent_test.runner.ThreadPoolExecutor')
-    def test_run_concurrent_tests_exception(self, mock_executor):
-        """Test concurrent test execution with exception."""
+
+    def test_run_concurrent_tests_exception(self):
+        """An exception escaping a worker counts as a failure."""
         with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
             mock_get_workers.return_value = 2
-            
+
             runner = ConcurrentTestRunner()
-            
-            # Mock executor context manager
-            mock_executor_instance = MagicMock()
-            mock_executor.return_value.__enter__.return_value = mock_executor_instance
-            
-            # Mock futures with exception
-            mock_future = MagicMock()
-            mock_future.result.side_effect = Exception("Worker error")
-            
-            mock_executor_instance.submit.return_value = mock_future
-            mock_executor_instance.as_completed.return_value = [mock_future]
-            
-            test_suites = [[MagicMock()]]
-            database_names = ['test_worker_0']
-            
-            result = runner._run_concurrent_tests(test_suites, database_names)
-            
+            runner._run_worker_tests_with_retry = MagicMock(
+                side_effect=Exception("Worker error")
+            )
+
+            result = runner._run_concurrent_tests(
+                [[MagicMock()]], {0: ('test_worker_0', MagicMock())}
+            )
+
             self.assertEqual(result, 1)  # Exception counts as failure
-            self.assertEqual(runner.database_errors, 1)
-    
-    @patch('django_concurrent_test.runner.settings')
-    @patch('django_concurrent_test.runner.connection')
-    def test_configure_worker_database(self, mock_connection, mock_settings):
-        """Test worker database configuration."""
-        with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
-            mock_get_workers.return_value = 2
-            
-            runner = ConcurrentTestRunner()
-            
-            runner._configure_worker_database('test_worker_1')
-            
-            # Check that database settings were updated
-            self.assertEqual(mock_settings.DATABASES['default']['NAME'], 'test_worker_1')
-            mock_connection.close.assert_called_once()
-            mock_connection.ensure_connection.assert_called_once()
-    
+            self.assertEqual(runner.worker_results[0]['error'], 'Worker error')
+
     def test_generate_benchmark_report(self):
-        """Test benchmark report generation."""
+        """Benchmark output goes to the logger, not print."""
         with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
             mock_get_workers.return_value = 2
-            
+
             runner = ConcurrentTestRunner(benchmark=True)
             runner.start_time = 100.0
             runner.end_time = 110.0
+            runner._total_test_count = 2
             runner.worker_results = {
-                0: {'duration': 5.0, 'failures': 0},
-                1: {'duration': 6.0, 'failures': 1}
+                0: {'duration': 5.0, 'failures': 0, 'db_operations': 2, 'db_errors': 0},
+                1: {'duration': 6.0, 'failures': 1, 'db_operations': 2, 'db_errors': 0},
             }
-            runner.database_operations = 4
-            runner.database_errors = 0
-            
-            # Mock print to capture output
-            with patch('builtins.print') as mock_print:
+
+            with patch('django_concurrent_test.runner.logger') as mock_logger:
                 runner._generate_benchmark_report()
-                
-                # Check that benchmark report was printed
-                mock_print.assert_called()
-                calls = [call[0][0] for call in mock_print.call_args_list]
-                self.assertTrue(any('[CONCURRENT] Benchmark Report' in call for call in calls))
+
+                mock_logger.info.assert_called()
+                logged = [c[0][0] for c in mock_logger.info.call_args_list]
+                self.assertTrue(
+                    any('Benchmark Report' in message for message in logged), logged
+                )
+
     
     def test_fallback_to_sequential(self):
         """Test fallback to sequential testing."""
@@ -338,22 +316,25 @@ class ConcurrentTestRunnerTests(TestCase):
             
             runner = ConcurrentTestRunner()
             
-            # Mock DiscoverRunner
-            with patch('django_concurrent_test.runner.DiscoverRunner') as mock_discover:
-                mock_discover_instance = MagicMock()
-                mock_discover.return_value = mock_discover_instance
-                mock_discover_instance.run_suite.return_value = 1
-                
+            # run_suite delegates through super(), so the parent method is
+            # what has to be patched — rebinding the DiscoverRunner name in
+            # the runner module would leave super() untouched.
+            with patch.object(DiscoverRunner, 'run_suite') as mock_parent_run_suite:
+                mock_parent_run_suite.return_value = 1
+
                 suite = [MagicMock()]
                 result = runner.run_suite(suite)
-                
+
                 self.assertEqual(result, 1)
-                mock_discover_instance.run_suite.assert_called_with(suite)
+                mock_parent_run_suite.assert_called_with(suite)
 
 
+# Concurrency is opt-in; without this the runner short-circuits to the
+# sequential path and none of the orchestration below is exercised.
+@override_settings(CONCURRENT_TEST={'ENABLED': True})
 class ConcurrentTestRunnerIntegrationTests(TestCase):
     """Integration tests for ConcurrentTestRunner."""
-    
+
     def setUp(self):
         """Set up test environment."""
         # Clear environment variables
@@ -363,38 +344,39 @@ class ConcurrentTestRunnerIntegrationTests(TestCase):
     
     @patch('django_concurrent_test.runner.validate_environment')
     @patch('django_concurrent_test.runner.check_telemetry_disabled')
-    @patch('django_concurrent_test.runner.setup_test_databases')
-    @patch('django_concurrent_test.runner.teardown_test_databases')
-    @patch('django_concurrent_test.runner.ThreadPoolExecutor')
-    def test_run_tests_success(self, mock_executor, mock_teardown, mock_setup, mock_check_telemetry, mock_validate):
+    def test_run_tests_success(self, mock_check_telemetry, mock_validate):
         """Test successful test run."""
-        # Setup mocks
-        mock_setup.return_value = ['test_worker_0', 'test_worker_1']
-        
-        mock_executor_instance = MagicMock()
-        mock_executor.return_value.__enter__.return_value = mock_executor_instance
-        
-        mock_future = MagicMock()
-        mock_future.result.return_value = {'failures': 0, 'db_operations': 1, 'db_errors': 0}
-        
-        mock_executor_instance.submit.return_value = mock_future
-        mock_executor_instance.as_completed.return_value = [mock_future]
-        
         with patch('django_concurrent_test.runner.get_safe_worker_count') as mock_get_workers:
             mock_get_workers.return_value = 2
-            
+
             runner = ConcurrentTestRunner()
-            
-            # Mock split_suites to return multiple suites
-            runner.split_suites = MagicMock(return_value=[[MagicMock()], [MagicMock()]])
-            
+
+            # Two distinct classes, so chunking can fill two workers: tests of
+            # one class always land together, so MagicMocks (which all share a
+            # class) would collapse into a single chunk.
+            runner.split_suites = MagicMock(return_value=make_tests_from_two_classes())
+
+            # Stub the database lifecycle; this asserts on orchestration, not
+            # on real cloning.
+            runner.setup_databases = MagicMock(return_value=[])
+            runner.teardown_databases = MagicMock()
+            runner._clone_databases_for_workers = MagicMock(return_value={
+                0: ('test_worker_0', MagicMock()),
+                1: ('test_worker_1', MagicMock()),
+            })
+            runner._teardown_databases = MagicMock()
+            runner._run_concurrent_tests = MagicMock(return_value=0)
+
             result = runner.run_tests(['app1'])
-            
+
             self.assertEqual(result, 0)
             mock_validate.assert_called_once()
             mock_check_telemetry.assert_called_once()
-            mock_setup.assert_called_once()
-            mock_teardown.assert_called_once()
+            runner.setup_databases.assert_called_once()
+            runner._clone_databases_for_workers.assert_called_once_with(2)
+            runner._run_concurrent_tests.assert_called_once()
+            runner._teardown_databases.assert_called_once()
+            runner.teardown_databases.assert_called_once()
     
     @patch('django_concurrent_test.runner.validate_environment')
     def test_run_tests_security_exception(self, mock_validate):
@@ -443,13 +425,17 @@ class ConcurrentTestRunnerIntegrationTests(TestCase):
             runner = ConcurrentTestRunner()
             
             # Mock split_suites to return single suite
-            runner.split_suites = MagicMock(return_value=[[MagicMock()]])
-            runner.run_suite = MagicMock(return_value=0)
-            
-            result = runner.run_tests(['app1'])
-            
-            self.assertEqual(result, 0)
-            runner.run_suite.assert_called_once()
+            runner.split_suites = MagicMock(return_value=[MagicMock()])
+
+            # Too few tests to parallelise, so the runner must hand the whole
+            # suite to the sequential path instead of spinning up workers.
+            with patch.object(runner, '_fallback_to_sequential') as mock_fallback:
+                mock_fallback.return_value = 0
+
+                result = runner.run_tests(['app1'])
+
+                self.assertEqual(result, 0)
+                mock_fallback.assert_called_once()
     
     @patch('django_concurrent_test.runner.validate_environment')
     def test_run_tests_unexpected_exception(self, mock_validate):

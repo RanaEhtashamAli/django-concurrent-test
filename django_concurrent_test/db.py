@@ -28,6 +28,61 @@ from .security import (
 
 logger = logging.getLogger(__name__)
 
+
+def generate_template_fingerprint(connection) -> str:
+    """Fingerprint the current schema so cached templates can be invalidated.
+
+    The template database is only reusable while the schema it was cloned from
+    is unchanged; after a new migration it is stale.  Hashing the live column
+    layout gives a cheap version marker to compare against.
+
+    Returns:
+        A 32 character MD5 hex digest of the connection's table/column layout.
+    """
+    import hashlib
+
+    vendor = getattr(connection, 'vendor', '')
+
+    # information_schema covers PostgreSQL and MySQL; SQLite needs its own
+    # catalog query.
+    if vendor == 'sqlite':
+        query = (
+            "SELECT m.name, p.name, p.type "
+            "FROM sqlite_master m "
+            "JOIN pragma_table_info(m.name) p "
+            "WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' "
+            "ORDER BY m.name, p.name"
+        )
+    else:
+        query = (
+            "SELECT table_name, column_name, data_type "
+            "FROM information_schema.columns "
+            "WHERE table_schema = DATABASE_SCHEMA_PLACEHOLDER "
+            "ORDER BY table_name, column_name"
+        )
+        if vendor == 'mysql':
+            query = query.replace('DATABASE_SCHEMA_PLACEHOLDER', 'DATABASE()')
+        else:
+            query = query.replace('DATABASE_SCHEMA_PLACEHOLDER', "'public'")
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(query)
+            rows = cursor.fetchall()
+    except Exception as e:
+        # A fingerprint we cannot compute must not be allowed to silently
+        # match a cached one, so fall back to a value that never repeats.
+        logger.warning(f"Failed to fingerprint schema, treating template as stale: {e}")
+        return hashlib.md5(f"unfingerprintable-{time.time()}".encode()).hexdigest()
+
+    digest = hashlib.md5()
+    for row in rows:
+        digest.update('|'.join('' if v is None else str(v) for v in row).encode())
+        digest.update(b'\n')
+
+    return digest.hexdigest()
+
+
 # Thread-safe template cache
 _template_cache = {}
 _template_cache_lock = threading.Lock()
@@ -39,6 +94,25 @@ _template_fingerprint_lock = threading.Lock()
 # Connection pool for worker databases
 _connection_pool = {}
 _connection_pool_lock = threading.Lock()
+
+# Prefix for the Django aliases registered per worker by get_worker_connection.
+WORKER_ALIAS_PREFIX = 'dct_worker_'
+
+
+def _unregister_worker_alias(worker_alias: str) -> None:
+    """Remove a dynamically registered worker alias from Django.
+
+    Left behind, the alias keeps showing up in django.db.connections, and
+    Django's test-database blocker then fails every later TestCase with
+    "Database connections to '<alias>' are not allowed in this test".
+    """
+    try:
+        from django.conf import settings as django_settings
+        django_settings.DATABASES.pop(worker_alias, None)
+        if worker_alias in connections._connections:
+            del connections._connections[worker_alias]
+    except Exception as e:
+        logger.debug(f"Could not clean up alias {worker_alias}: {e}")
 
 
 class DatabaseCloner:
@@ -237,17 +311,16 @@ class PostgreSQLCloner(DatabaseCloner):
                     logger.warning(f"Database {worker_db_name} already exists, dropping it")
                     self.drop_database(worker_db_name)
                 
-                # Create database from template0 (clean template)
+                # Clone straight from our template database.  Postgres copies
+                # the whole schema this way; the previous two-step version
+                # created an empty DB from template0 and then called
+                # pg_restore_schema(), which is not a PostgreSQL function and
+                # left every worker database without a schema.
                 cursor.execute(
                     f"CREATE DATABASE {worker_db_name} "
-                    f"TEMPLATE template0"
+                    f"TEMPLATE {self._template_db_name}"
                 )
-                
-                # Apply schema from our template database
-                cursor.execute(
-                    f"SELECT pg_restore_schema('{self._template_db_name}', '{worker_db_name}')"
-                )
-                
+
                 logger.info(f"Created PostgreSQL database: {worker_db_name}")
                 return worker_db_name
                 
@@ -284,41 +357,35 @@ class PostgreSQLCloner(DatabaseCloner):
             for worker_id in worker_ids
         ]
         
+        # PostgreSQL refuses CREATE DATABASE inside a transaction block, so
+        # these cannot be batched atomically.  Created databases are tracked
+        # and dropped on failure to get the same all-or-nothing outcome.
+        created: List[str] = []
         try:
             with self.connection.cursor() as cursor:
-                # Start transaction
-                cursor.execute("BEGIN")
-                
-                try:
-                    for db_name in db_names:
-                        # Check if database already exists
-                        if self.database_exists(db_name):
-                            logger.warning(f"Database {db_name} already exists, dropping it")
-                            self.drop_database(db_name)
-                        
-                        # Create database from template0
-                        cursor.execute(
-                            f"CREATE DATABASE {db_name} "
-                            f"TEMPLATE template0"
-                        )
-                        
-                        # Apply schema from template
-                        cursor.execute(
-                            f"SELECT pg_restore_schema('{self._template_db_name}', '{db_name}')"
-                        )
-                    
-                    # Commit transaction
-                    cursor.execute("COMMIT")
-                    
-                    logger.info(f"Created {len(db_names)} PostgreSQL databases in batch")
-                    return db_names
-                    
-                except Exception as e:
-                    # Rollback on error
-                    cursor.execute("ROLLBACK")
-                    raise e
-                    
+                for db_name in db_names:
+                    # Check if database already exists
+                    if self.database_exists(db_name):
+                        logger.warning(f"Database {db_name} already exists, dropping it")
+                        self.drop_database(db_name)
+
+                    cursor.execute(
+                        f"CREATE DATABASE {db_name} "
+                        f"TEMPLATE {self._template_db_name}"
+                    )
+                    created.append(db_name)
+
+            logger.info(f"Created {len(db_names)} PostgreSQL databases in batch")
+            return db_names
+
         except Exception as e:
+            for db_name in created:
+                try:
+                    self.drop_database(db_name)
+                except Exception as cleanup_error:
+                    logger.warning(
+                        f"Failed to clean up {db_name} after batch failure: {cleanup_error}"
+                    )
             raise DatabaseCloneException(
                 f"Failed to clone PostgreSQL databases in batch: {e}"
             ) from e
@@ -333,10 +400,11 @@ class PostgreSQLCloner(DatabaseCloner):
         Raises:
             DatabaseCloneException: If dropping fails
         """
-        from django.db import connection
-        
+        # self.connection, not the global: during a concurrent run
+        # connections['default'] is swapped per worker thread, so the global
+        # can point at a different database than this cloner was built for.
         try:
-            with connection.cursor() as cursor:
+            with self.connection.cursor() as cursor:
                 # Terminate connections to the database
                 cursor.execute(
                     f"SELECT pg_terminate_backend(pid) "
@@ -363,10 +431,11 @@ class PostgreSQLCloner(DatabaseCloner):
         Returns:
             bool: True if database exists
         """
-        from django.db import connection
-        
+        # self.connection, not the global: during a concurrent run
+        # connections['default'] is swapped per worker thread, so the global
+        # can point at a different database than this cloner was built for.
         try:
-            with connection.cursor() as cursor:
+            with self.connection.cursor() as cursor:
                 cursor.execute(
                     "SELECT 1 FROM pg_database WHERE datname = %s",
                     [db_name]
@@ -653,10 +722,11 @@ class MySQLCloner(DatabaseCloner):
         Raises:
             DatabaseCloneException: If dropping fails
         """
-        from django.db import connection
-        
+        # self.connection, not the global: during a concurrent run
+        # connections['default'] is swapped per worker thread, so the global
+        # can point at a different database than this cloner was built for.
         try:
-            with connection.cursor() as cursor:
+            with self.connection.cursor() as cursor:
                 cursor.execute(f"DROP DATABASE IF EXISTS {db_name}")
                 logger.info(f"Dropped MySQL database: {db_name}")
                 
@@ -675,10 +745,11 @@ class MySQLCloner(DatabaseCloner):
         Returns:
             bool: True if database exists
         """
-        from django.db import connection
-        
+        # self.connection, not the global: during a concurrent run
+        # connections['default'] is swapped per worker thread, so the global
+        # can point at a different database than this cloner was built for.
         try:
-            with connection.cursor() as cursor:
+            with self.connection.cursor() as cursor:
                 cursor.execute(
                     "SELECT 1 FROM information_schema.schemata "
                     "WHERE schema_name = %s",
@@ -772,7 +843,7 @@ def get_worker_connection(worker_id: int, database_name: str, alias: str = 'defa
     """
     global _connection_pool, _connection_pool_lock
 
-    worker_alias = f'dct_worker_{worker_id}'
+    worker_alias = f'{WORKER_ALIAS_PREFIX}{worker_id}'
     connection_key = f"{worker_id}_{database_name}_{alias}"
 
     with _connection_pool_lock:
@@ -817,7 +888,7 @@ def close_worker_connection(worker_id: int, database_name: str, alias: str = 'de
     """
     global _connection_pool, _connection_pool_lock
 
-    worker_alias = f'dct_worker_{worker_id}'
+    worker_alias = f'{WORKER_ALIAS_PREFIX}{worker_id}'
     connection_key = f"{worker_id}_{database_name}_{alias}"
 
     with _connection_pool_lock:
@@ -831,13 +902,7 @@ def close_worker_connection(worker_id: int, database_name: str, alias: str = 'de
                 del _connection_pool[connection_key]
 
         # Remove the dynamic alias so Django doesn't keep a stale reference
-        try:
-            from django.conf import settings as django_settings
-            django_settings.DATABASES.pop(worker_alias, None)
-            if worker_alias in connections._connections:
-                del connections._connections[worker_alias]
-        except Exception as e:
-            logger.debug(f"Could not clean up alias {worker_alias}: {e}")
+        _unregister_worker_alias(worker_alias)
 
 
 def clear_connection_pool():
@@ -858,6 +923,18 @@ def clear_connection_pool():
                 logger.warning(f"Error closing connection {connection_key}: {e}")
         
         _connection_pool.clear()
+
+        # Also drop the dynamic worker aliases, exactly as
+        # close_worker_connection does for a single worker.  Clearing only the
+        # pool left them registered in settings.DATABASES, and Django's
+        # test-database blocker then rejected every subsequent TestCase.
+        from django.conf import settings as django_settings
+        for worker_alias in [
+            a for a in list(django_settings.DATABASES)
+            if a.startswith(WORKER_ALIAS_PREFIX)
+        ]:
+            _unregister_worker_alias(worker_alias)
+
         logger.info("Connection pool cleared")
 
 
@@ -1219,9 +1296,11 @@ def terminate_connections(db_name, vendor):
                 for result in results:
                     if result[0]:
                         cursor.execute(result[0])
-            elif vendor == 'sqlite3':
-                # No-op for SQLite - file-based database doesn't need connection termination
-                logger.debug(f"SQLite3: Skipping connection termination for {db_name}")
+            elif vendor in ('sqlite', 'sqlite3'):
+                # No-op for SQLite - file-based database doesn't need connection
+                # termination.  Django reports this vendor as 'sqlite'; matching
+                # only 'sqlite3' sent it to the unsupported-vendor warning below.
+                logger.debug(f"SQLite: Skipping connection termination for {db_name}")
             # Add other database support as needed
             else:
                 logger.warning(f"Terminate connections not implemented for vendor: {vendor}")

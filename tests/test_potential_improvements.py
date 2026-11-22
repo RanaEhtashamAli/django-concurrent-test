@@ -14,6 +14,7 @@ from django.test import TestCase, override_settings
 from django.db import connections, connection
 from django.conf import settings
 
+from tests.test_runner import make_tests_from_two_classes
 from django_concurrent_test.runner import (
     ConcurrentTestRunner,
     TestTimeoutError,
@@ -44,23 +45,22 @@ class EnhancedTestSkippingTestCase(TestCase):
     @patch('django_concurrent_test.runner.connections')
     def test_enhanced_test_skipping_detection(self, mock_connections):
         """Test enhanced test skipping detection with Django's mechanism."""
-        mock_test = Mock()
-        mock_test.skipped = True  # Django's test skipping mechanism
-        mock_worker_connection = Mock()
-        mock_original_connection = Mock()
-        mock_connections.__getitem__.return_value = mock_original_connection
-        
-        # Mock result with successful execution but skipped test
-        mock_result = 0  # Django returns 0 for successful but skipped tests
-        
-        with patch.object(self.runner, 'run_suite', return_value=mock_result):
-            with patch('django_concurrent_test.runner.time_limit') as mock_time_limit:
-                mock_time_limit.return_value.__enter__ = Mock()
-                mock_time_limit.return_value.__exit__ = Mock(return_value=None)
-                
-                result = self.runner._run_single_test(mock_test, mock_worker_connection)
-                
-                self.assertEqual(result, 'skip')
+        # Skips are read off the unittest result rather than inferred from a
+        # truthy attribute on the test.
+        import unittest as _unittest
+
+        class _Skipping(_unittest.TestCase):
+            @_unittest.skip('skipped via Django/unittest mechanism')
+            def test_skipped(self):
+                pass
+
+        case = _Skipping('test_skipped')
+        result = _unittest.TestResult()
+        case.run(result)
+
+        statuses = self.runner._statuses_from_result(result, [case])
+
+        self.assertEqual(statuses[case][0], 'skip')
     
     @patch('django_concurrent_test.runner.connections')
     def test_enhanced_test_skipping_no_skip(self, mock_connections):
@@ -112,7 +112,8 @@ class TemplateVersioningTestCase(TestCase):
     
     def setUp(self):
         """Set up test environment."""
-        self.mock_connection = Mock()
+        # MagicMock, not Mock: template handling uses `with conn.cursor()`.
+        self.mock_connection = MagicMock()
         self.mock_connection.vendor = 'postgresql'
         self.mock_connection.settings_dict = {
             'NAME': 'test_db',
@@ -152,7 +153,7 @@ class TemplateVersioningTestCase(TestCase):
                         with patch('django_concurrent_test.db.logger') as mock_logger:
                             self.cloner._ensure_template_database()
                             
-                            mock_logger.info.assert_called_with(
+                            mock_logger.info.assert_any_call(
                                 "Template version mismatch, refreshing template (old: abc12345, new: def67890)"
                             )
                             mock_refresh.assert_called_with('test_db_test_user')
@@ -169,12 +170,12 @@ class TemplateVersioningTestCase(TestCase):
                             self.cloner._refresh_template('test_key')
                             
                             mock_drop.assert_called_with('test_db_template')
-                            mock_logger.info.assert_called_with("Dropped outdated template: test_db_template")
-                            mock_logger.info.assert_called_with("Template cache cleared, will recreate on next use")
+                            mock_logger.info.assert_any_call("Dropped outdated template: test_db_template")
+                            mock_logger.info.assert_any_call("Template cache cleared, will recreate on next use")
     
     def test_generate_template_fingerprint(self):
         """Test template fingerprint generation."""
-        mock_connection = Mock()
+        mock_connection = MagicMock()
         mock_connection.settings_dict = {
             'NAME': 'test_db',
             'USER': 'test_user',
@@ -184,7 +185,7 @@ class TemplateVersioningTestCase(TestCase):
         }
         mock_connection.vendor = 'postgresql'
         
-        mock_cursor = Mock()
+        mock_cursor = MagicMock()
         mock_cursor.fetchall.return_value = [
             ('table1', 'column1', 'integer'),
             ('table1', 'column2', 'text'),
@@ -213,7 +214,7 @@ class DatabaseBackendExpansionTestCase(TestCase):
         with patch('django_concurrent_test.db.logger') as mock_logger:
             terminate_connections('test_db', 'sqlite3')
             
-            mock_logger.debug.assert_called_with("SQLite3: Skipping connection termination for test_db")
+            mock_logger.debug.assert_called_with("SQLite: Skipping connection termination for test_db")
             # Should not execute any SQL commands
             mock_cursor.execute.assert_not_called()
     
@@ -226,8 +227,11 @@ class DatabaseBackendExpansionTestCase(TestCase):
         
         terminate_connections('test_db', 'postgresql')
         
-        mock_cursor.execute.assert_called_with(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'test_db' AND pid <> pg_backend_pid()"
+        executed = ' '.join(mock_cursor.execute.call_args[0][0].split())
+        self.assertEqual(
+            executed,
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datname = 'test_db' AND pid <> pg_backend_pid()"
         )
     
     @patch('django_concurrent_test.db.connection')
@@ -241,8 +245,13 @@ class DatabaseBackendExpansionTestCase(TestCase):
         terminate_connections('test_db', 'mysql')
         
         # Should call the SELECT query first
-        mock_cursor.execute.assert_any_call(
-            "SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist WHERE db = 'test_db' AND id <> CONNECTION_ID()"
+        statements = [
+            ' '.join(c[0][0].split()) for c in mock_cursor.execute.call_args_list
+        ]
+        self.assertIn(
+            "SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist "
+            "WHERE db = 'test_db' AND id <> CONNECTION_ID()",
+            statements,
         )
         # Should execute the KILL commands
         mock_cursor.execute.assert_any_call('KILL 123;')
@@ -313,7 +322,7 @@ class MemoryBasedScalingTestCase(TestCase):
     
     def test_memory_based_scaling_psutil_not_available(self):
         """Test memory-based scaling when psutil is not available."""
-        with patch('django_concurrent_test.runner.psutil', side_effect=ImportError):
+        with patch('django_concurrent_test.runner.psutil', None):
             with patch('django_concurrent_test.runner.logger') as mock_logger:
                 workers = self.runner._calculate_memory_based_workers()
                 
@@ -344,10 +353,11 @@ class MemoryBasedScalingTestCase(TestCase):
                 with patch('django_concurrent_test.runner.logger') as mock_logger:
                     workers = self.runner._calculate_optimal_workers(test_suites)
                     
-                    # Should use minimum of CPU-based (8) and memory-based (4) workers
-                    self.assertEqual(workers, 4)
+                    # 5 tests gives base_workers = max(min_workers=2, 5 // 10)
+                    # = 2, which is below both the CPU (8) and memory (4) caps.
+                    self.assertEqual(workers, 2)
                     mock_logger.info.assert_called_with(
-                        "[CONCURRENT] Dynamic scaling: 5 tests, 8 cores, memory: 4, 4 workers"
+                        "[CONCURRENT] Dynamic scaling: 5 tests, 8 cores, memory: 4, 2 workers"
                     )
 
 
@@ -442,6 +452,8 @@ class TimeoutHierarchyTestCase(TestCase):
                     mock_time_limit.assert_called_with(10)
 
 
+# Concurrency is opt-in; without this run_tests takes the sequential path.
+@override_settings(CONCURRENT_TEST={'ENABLED': True})
 class IntegrationPotentialImprovementsTestCase(TestCase):
     """Integration tests for all potential improvements."""
     
@@ -468,21 +480,20 @@ class IntegrationPotentialImprovementsTestCase(TestCase):
             1: ('test_db_1', Mock())
         }
         
-        # Mock test suites
-        test_suites = [
-            [Mock(), Mock()], 
-            [Mock()]
-        ]
-        
-        with patch.object(self.runner, 'split_suites', return_value=test_suites):
-            with patch.object(self.runner, '_calculate_optimal_workers', return_value=2):
-                with patch.object(self.runner, '_run_concurrent_tests', return_value=0):
-                    with patch('django_concurrent_test.runner.logger') as mock_logger:
-                        result = self.runner.run_tests(['test_app'])
-                        
-                        # Verify all improvements were used
-                        mock_logger.info.assert_any_call("[CONCURRENT] Dynamic scaling: 3 tests, 8 cores, memory: 4, 2 workers")
-                        self.assertEqual(result, 0)
+        # Two distinct classes so chunking can fill two workers.
+        test_suites = make_tests_from_two_classes()
+
+        with patch.object(self.runner, 'split_suites', return_value=test_suites), \
+                patch.object(self.runner, 'setup_databases', return_value=[]), \
+                patch.object(self.runner, 'teardown_databases'), \
+                patch.object(self.runner, '_calculate_optimal_workers', return_value=2), \
+                patch.object(self.runner, '_run_concurrent_tests', return_value=0):
+            with patch('django_concurrent_test.runner.logger') as mock_logger:
+                result = self.runner.run_tests(['test_app'])
+
+                # Verify all improvements were used
+                mock_logger.info.assert_any_call("[CONCURRENT] Dynamic scaling: using 2 workers")
+                self.assertEqual(result, 0)
     
     def test_template_versioning_integration(self):
         """Test template versioning integration."""

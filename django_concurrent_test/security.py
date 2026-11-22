@@ -13,6 +13,8 @@ import psutil
 from typing import Optional, Dict, Any, List
 from contextlib import contextmanager
 
+from django.db import connection
+
 from .exceptions import SecurityException, PermissionException
 
 logger = logging.getLogger(__name__)
@@ -339,8 +341,6 @@ def validate_database_permissions() -> None:
     Raises:
         PermissionException: If the user lacks CREATE DATABASE rights.
     """
-    from django.db import connection
-
     try:
         vendor = connection.vendor
         if vendor == 'postgresql':

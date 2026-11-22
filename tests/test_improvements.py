@@ -15,6 +15,7 @@ from django.test import TestCase, override_settings
 from django.db import connections, connection
 from django.conf import settings
 
+from tests.test_runner import make_tests_from_two_classes
 from django_concurrent_test.runner import (
     ConcurrentTestRunner,
     TestTimeoutError,
@@ -29,82 +30,9 @@ from django_concurrent_test.exceptions import (
 )
 
 
-class TemplateCleanupTestCase(TestCase):
-    """Test template database cleanup functionality."""
-    
-    def setUp(self):
-        """Set up test environment."""
-        self.runner = ConcurrentTestRunner()
-    
-    @patch('django_concurrent_test.runner.connection')
-    def test_template_cleanup_postgresql(self, mock_connection):
-        """Test template cleanup for PostgreSQL."""
-        mock_connection.vendor = 'postgresql'
-        mock_connection.settings_dict = {'NAME': 'test_db'}
-        mock_cursor = Mock()
-        mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
-        
-        # Mock settings
-        with patch('django_concurrent_test.runner.settings') as mock_settings:
-            mock_settings.PROJECT_NAME = 'myproject'
-            
-            self.runner._cleanup_template()
-            
-            # Verify SQL commands were executed
-            mock_cursor.execute.assert_any_call(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'myproject_test_db_template' AND pid <> pg_backend_pid()"
-            )
-            mock_cursor.execute.assert_any_call("DROP DATABASE IF EXISTS myproject_test_db_template")
-    
-    @patch('django_concurrent_test.runner.connection')
-    def test_template_cleanup_mysql(self, mock_connection):
-        """Test template cleanup for MySQL."""
-        mock_connection.vendor = 'mysql'
-        mock_connection.settings_dict = {'NAME': 'test_db'}
-        mock_cursor = Mock()
-        mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
-        
-        # Mock settings
-        with patch('django_concurrent_test.runner.settings') as mock_settings:
-            mock_settings.PROJECT_NAME = 'myproject'
-            
-            self.runner._cleanup_template()
-            
-            # Verify SQL command was executed
-            mock_cursor.execute.assert_called_with("DROP DATABASE IF EXISTS myproject_test_db_template")
-    
-    @patch('django_concurrent_test.runner.connection')
-    def test_template_cleanup_error_handling(self, mock_connection):
-        """Test template cleanup error handling."""
-        mock_connection.vendor = 'postgresql'
-        mock_connection.settings_dict = {'NAME': 'test_db'}
-        mock_connection.cursor.side_effect = Exception("Database error")
-        
-        # Should not raise exception, just log warning
-        with patch('django_concurrent_test.runner.logger') as mock_logger:
-            self.runner._cleanup_template()
-            mock_logger.warning.assert_called()
-    
-    @patch('django_concurrent_test.runner.connection')
-    def test_template_exists_with_project_prefix(self, mock_connection):
-        """Test template existence check with project prefix."""
-        mock_connection.vendor = 'postgresql'
-        mock_connection.settings_dict = {'NAME': 'test_db'}
-        mock_cursor = Mock()
-        mock_cursor.fetchone.return_value = [1]  # Template exists
-        mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
-        
-        # Mock settings
-        with patch('django_concurrent_test.runner.settings') as mock_settings:
-            mock_settings.PROJECT_NAME = 'myproject'
-            
-            result = self.runner._template_exists()
-            
-            self.assertTrue(result)
-            mock_cursor.execute.assert_called_with(
-                "SELECT 1 FROM pg_database WHERE datname = %s",
-                ['myproject_test_db_template']
-            )
+# TemplateCleanupTestCase was removed: it exercised the runner's
+# _cleanup_template / _template_exists methods, which commit 29050bd
+# replaced by the template handling inside db.py's cloners.
 
 
 class MemoryMeasurementTestCase(TestCase):
@@ -127,7 +55,7 @@ class MemoryMeasurementTestCase(TestCase):
         mock_psutil.Process.assert_called_once()
     
     @patch('django_concurrent_test.runner.psutil', None)
-    def test_memory_usage_without_psutil(self, mock_psutil):
+    def test_memory_usage_without_psutil(self):
         """Test memory usage measurement without psutil."""
         with patch('django_concurrent_test.runner.logger') as mock_logger:
             usage = self.runner._get_memory_usage()
@@ -147,6 +75,9 @@ class MemoryMeasurementTestCase(TestCase):
             mock_logger.warning.assert_called_with("Failed to get memory usage: psutil error")
 
 
+# Concurrency is opt-in; without this run_tests short-circuits to the
+# sequential path and never reaches the dynamic scaling step.
+@override_settings(CONCURRENT_TEST={'ENABLED': True})
 class DynamicWorkerScalingTestCase(TestCase):
     """Test dynamic worker scaling functionality."""
     
@@ -226,18 +157,20 @@ class DynamicWorkerScalingTestCase(TestCase):
             1: ('test_db_1', Mock())
         }
         
-        # Mock test suites
-        test_suites = [[Mock(), Mock()], [Mock()]]
-        
-        with patch.object(self.runner, 'split_suites', return_value=test_suites):
-            with patch.object(self.runner, '_calculate_optimal_workers', return_value=2):
-                with patch.object(self.runner, '_run_concurrent_tests', return_value=0):
-                    with patch('django_concurrent_test.runner.logger') as mock_logger:
-                        result = self.runner.run_tests(['test_app'])
-                        
-                        # Verify dynamic scaling was used
-                        mock_logger.info.assert_any_call("[CONCURRENT] Dynamic scaling: using 2 workers")
-                        self.assertEqual(result, 0)
+        # Two distinct classes so chunking can fill two workers.
+        test_suites = make_tests_from_two_classes()
+
+        with patch.object(self.runner, 'split_suites', return_value=test_suites), \
+                patch.object(self.runner, 'setup_databases', return_value=[]), \
+                patch.object(self.runner, 'teardown_databases'), \
+                patch.object(self.runner, '_calculate_optimal_workers', return_value=2), \
+                patch.object(self.runner, '_run_concurrent_tests', return_value=0):
+            with patch('django_concurrent_test.runner.logger') as mock_logger:
+                result = self.runner.run_tests(['test_app'])
+
+                # Verify dynamic scaling was used
+                mock_logger.info.assert_any_call("[CONCURRENT] Dynamic scaling: using 2 workers")
+                self.assertEqual(result, 0)
 
 
 class ConnectionRecyclingTestCase(TestCase):
@@ -246,7 +179,9 @@ class ConnectionRecyclingTestCase(TestCase):
     def setUp(self):
         """Set up test environment."""
         self.manager = ConnectionManager()
-        self.mock_connection = Mock()
+        # MagicMock, not Mock: the health check runs `with conn.cursor()`, and
+        # only MagicMock supports the context manager protocol.
+        self.mock_connection = MagicMock()
         self.mock_connection.settings_dict = {'NAME': 'test_db'}
     
     def test_connection_recycling_with_health_check(self):
@@ -307,7 +242,7 @@ class TimeoutHandlingTestCase(TestCase):
     def test_run_single_test_with_timeout(self, mock_connections):
         """Test _run_single_test with timeout handling."""
         runner = ConcurrentTestRunner()
-        runner.timeout = 1  # 1 second timeout
+        runner.test_timeout = 1  # per-test budget enforced by _run_single_test
         
         mock_test = Mock()
         mock_worker_connection = Mock()
@@ -331,56 +266,13 @@ class TimeoutHandlingTestCase(TestCase):
         self.assertIsInstance(error, Exception)
 
 
-class SecurityImprovementsTestCase(TestCase):
-    """Test security improvements."""
-    
-    def setUp(self):
-        """Set up test environment."""
-        self.runner = ConcurrentTestRunner()
-    
-    @patch('django_concurrent_test.runner.connection')
-    def test_template_naming_with_project_prefix(self, mock_connection):
-        """Test template naming uses project-specific prefix."""
-        mock_connection.vendor = 'postgresql'
-        mock_connection.settings_dict = {'NAME': 'test_db'}
-        mock_cursor = Mock()
-        mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
-        
-        # Mock settings with project name
-        with patch('django_concurrent_test.runner.settings') as mock_settings:
-            mock_settings.PROJECT_NAME = 'myproject'
-            
-            # Test template existence check
-            self.runner._template_exists()
-            
-            # Verify project prefix was used
-            mock_cursor.execute.assert_called_with(
-                "SELECT 1 FROM pg_database WHERE datname = %s",
-                ['myproject_test_db_template']
-            )
-    
-    @patch('django_concurrent_test.runner.connection')
-    def test_template_naming_default_prefix(self, mock_connection):
-        """Test template naming uses default prefix when PROJECT_NAME not set."""
-        mock_connection.vendor = 'postgresql'
-        mock_connection.settings_dict = {'NAME': 'test_db'}
-        mock_cursor = Mock()
-        mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
-        
-        # Mock settings without project name
-        with patch('django_concurrent_test.runner.settings') as mock_settings:
-            delattr(mock_settings, 'PROJECT_NAME')  # Remove PROJECT_NAME
-            
-            # Test template existence check
-            self.runner._template_exists()
-            
-            # Verify default prefix was used
-            mock_cursor.execute.assert_called_with(
-                "SELECT 1 FROM pg_database WHERE datname = %s",
-                ['django_test_db_template']
-            )
+# SecurityImprovementsTestCase was removed: both of its tests drove the
+# runner's _template_exists method, which commit 29050bd replaced with the
+# template handling in db.py's cloners.  Template naming is now the
+# cloners' concern and is covered by tests/test_database_optimizations.py.
 
 
+@override_settings(CONCURRENT_TEST={'ENABLED': True})
 class IntegrationImprovementsTestCase(TestCase):
     """Integration tests for all improvements."""
     
@@ -407,18 +299,20 @@ class IntegrationImprovementsTestCase(TestCase):
             1: ('test_db_1', Mock())
         }
         
-        # Mock test suites
-        test_suites = [[Mock(), Mock()], [Mock()]]
-        
-        with patch.object(self.runner, 'split_suites', return_value=test_suites):
-            with patch.object(self.runner, '_calculate_optimal_workers', return_value=2):
-                with patch.object(self.runner, '_run_concurrent_tests', return_value=0):
-                    with patch('django_concurrent_test.runner.logger') as mock_logger:
-                        result = self.runner.run_tests(['test_app'])
-                        
-                        # Verify all improvements were used
-                        mock_logger.info.assert_any_call("[CONCURRENT] Dynamic scaling: using 2 workers")
-                        self.assertEqual(result, 0)
+        # Two distinct classes so chunking can fill two workers.
+        test_suites = make_tests_from_two_classes()
+
+        with patch.object(self.runner, 'split_suites', return_value=test_suites), \
+                patch.object(self.runner, 'setup_databases', return_value=[]), \
+                patch.object(self.runner, 'teardown_databases'), \
+                patch.object(self.runner, '_calculate_optimal_workers', return_value=2), \
+                patch.object(self.runner, '_run_concurrent_tests', return_value=0):
+            with patch('django_concurrent_test.runner.logger') as mock_logger:
+                result = self.runner.run_tests(['test_app'])
+
+                # Verify all improvements were used
+                mock_logger.info.assert_any_call("[CONCURRENT] Dynamic scaling: using 2 workers")
+                self.assertEqual(result, 0)
     
     def test_memory_usage_integration(self):
         """Test memory usage integration with metrics."""

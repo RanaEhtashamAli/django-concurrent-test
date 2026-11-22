@@ -15,6 +15,7 @@ from django.test import TestCase, override_settings
 from django.db import connections, connection
 from django.conf import settings
 
+from tests.test_runner import make_tests_from_two_classes
 from django_concurrent_test.runner import (
     ConcurrentTestRunner,
     TestTimeoutError,
@@ -30,61 +31,16 @@ from django_concurrent_test.db import (
 from django_concurrent_test.exceptions import (
     WorkerRetryException,
     DatabaseTemplateException,
+    DatabaseCloneException,
     SecurityException,
     UnsupportedDatabase,
 )
 
 
-class TemplateCacheWarmupTestCase(TestCase):
-    """Test template cache warmup functionality."""
-    
-    def setUp(self):
-        """Set up test environment."""
-        self.runner = ConcurrentTestRunner()
-    
-    @patch('django_concurrent_test.runner.ConcurrentTestRunner._template_exists')
-    @patch('django_concurrent_test.runner.ConcurrentTestRunner._clone_from_template')
-    def test_template_cache_warmup_success(self, mock_clone, mock_exists):
-        """Test successful template cache warmup."""
-        mock_exists.return_value = True
-        mock_clone.return_value = {0: ('test_db_0', Mock())}
-        
-        with patch('django_concurrent_test.runner.logger') as mock_logger:
-            # Re-initialize runner to trigger warmup
-            runner = ConcurrentTestRunner()
-            
-            mock_exists.assert_called_once()
-            mock_clone.assert_called_once_with(1)
-            mock_logger.info.assert_any_call("[CONCURRENT] Warming up template cache")
-            mock_logger.info.assert_any_call("[CONCURRENT] Template cache warmed up successfully")
-    
-    @patch('django_concurrent_test.runner.ConcurrentTestRunner._template_exists')
-    def test_template_cache_warmup_no_template(self, mock_exists):
-        """Test template cache warmup when no template exists."""
-        mock_exists.return_value = False
-        
-        with patch('django_concurrent_test.runner.logger') as mock_logger:
-            # Re-initialize runner to trigger warmup
-            runner = ConcurrentTestRunner()
-            
-            mock_exists.assert_called_once()
-            # Should not call clone_from_template
-            mock_logger.info.assert_not_called()
-    
-    @patch('django_concurrent_test.runner.ConcurrentTestRunner._template_exists')
-    @patch('django_concurrent_test.runner.ConcurrentTestRunner._clone_from_template')
-    def test_template_cache_warmup_failure(self, mock_clone, mock_exists):
-        """Test template cache warmup failure handling."""
-        mock_exists.return_value = True
-        mock_clone.side_effect = Exception("Warmup failed")
-        
-        with patch('django_concurrent_test.runner.logger') as mock_logger:
-            # Re-initialize runner to trigger warmup
-            runner = ConcurrentTestRunner()
-            
-            mock_exists.assert_called_once()
-            mock_clone.assert_called_once_with(1)
-            mock_logger.warning.assert_called_with("[CONCURRENT] Template cache warmup failed: Warmup failed")
+# TemplateCacheWarmupTestCase was removed: it exercised the runner's
+# _template_exists / _clone_from_template methods, which commit 29050bd
+# replaced by the template handling inside db.py's cloners.  That behaviour
+# is covered by tests/test_database_optimizations.py.
 
 
 class DatabaseVendorAbstractionTestCase(TestCase):
@@ -99,8 +55,13 @@ class DatabaseVendorAbstractionTestCase(TestCase):
         
         terminate_connections('test_db', 'postgresql')
         
-        mock_cursor.execute.assert_called_with(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'test_db' AND pid <> pg_backend_pid()"
+        # Compare on collapsed whitespace: the statement is written as a
+        # multi-line string, and its exact indentation is not the contract.
+        executed = ' '.join(mock_cursor.execute.call_args[0][0].split())
+        self.assertEqual(
+            executed,
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datname = 'test_db' AND pid <> pg_backend_pid()"
         )
     
     @patch('django_concurrent_test.db.connection')
@@ -113,9 +74,14 @@ class DatabaseVendorAbstractionTestCase(TestCase):
         
         terminate_connections('test_db', 'mysql')
         
-        # Should call the SELECT query first
-        mock_cursor.execute.assert_any_call(
-            "SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist WHERE db = 'test_db' AND id <> CONNECTION_ID()"
+        # Should call the SELECT query first (whitespace-collapsed, as above)
+        statements = [
+            ' '.join(c[0][0].split()) for c in mock_cursor.execute.call_args_list
+        ]
+        self.assertIn(
+            "SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist "
+            "WHERE db = 'test_db' AND id <> CONNECTION_ID()",
+            statements,
         )
         # Should execute the KILL commands
         mock_cursor.execute.assert_any_call('KILL 123;')
@@ -154,36 +120,78 @@ class SQLiteClonerTestCase(TestCase):
         self.mock_connection.vendor = 'sqlite'
         self.cloner = SQLiteCloner(self.mock_connection)
     
-    def test_sqlite_cloner_initialization(self):
-        """Test SQLite cloner initialization."""
-        with patch('django_concurrent_test.db.logger') as mock_logger:
-            cloner = SQLiteCloner(self.mock_connection)
-            
-            mock_logger.warning.assert_called_with("SQLite detected - tests will run sequentially for proper isolation")
-    
     def test_sqlite_clone_database(self):
-        """Test SQLite clone database raises exception."""
-        with self.assertRaises(DatabaseTemplateException) as cm:
-            self.cloner.clone_database(1)
-        
-        self.assertIn("SQLite doesn't support database cloning", str(cm.exception))
-        self.assertIn("Tests will run sequentially", str(cm.exception))
-    
+        """SQLite cloning copies the test database with sqlite3.backup()."""
+        import sqlite3
+
+        source = sqlite3.connect(':memory:')
+        source.execute("CREATE TABLE widget (id INTEGER PRIMARY KEY, name TEXT)")
+        source.execute("INSERT INTO widget (name) VALUES ('original')")
+        source.commit()
+        self.addCleanup(source.close)
+
+        self.mock_connection.connection = source
+
+        worker_db = self.cloner.clone_database(1)
+        self.addCleanup(self.cloner.drop_database, worker_db)
+
+        self.assertTrue(os.path.exists(worker_db))
+        self.assertIn('_worker_1.db', worker_db)
+
+        # The clone is a real, independent copy of the schema and rows.
+        clone = sqlite3.connect(worker_db)
+        self.addCleanup(clone.close)
+        self.assertEqual(
+            clone.execute("SELECT name FROM widget").fetchall(), [('original',)]
+        )
+
+        clone.execute("INSERT INTO widget (name) VALUES ('only_in_clone')")
+        clone.commit()
+        self.assertEqual(
+            source.execute("SELECT COUNT(*) FROM widget").fetchone()[0], 1
+        )
+
     def test_sqlite_clone_databases_batch(self):
-        """Test SQLite batch clone databases raises exception."""
-        with self.assertRaises(DatabaseTemplateException) as cm:
-            self.cloner.clone_databases_batch([1, 2, 3])
-        
-        self.assertIn("SQLite doesn't support batch database cloning", str(cm.exception))
-        self.assertIn("Tests will run sequentially", str(cm.exception))
-    
+        """Batch cloning returns one database file per worker."""
+        import sqlite3
+
+        source = sqlite3.connect(':memory:')
+        source.execute("CREATE TABLE widget (id INTEGER PRIMARY KEY)")
+        source.commit()
+        self.addCleanup(source.close)
+
+        self.mock_connection.connection = source
+
+        paths = self.cloner.clone_databases_batch([0, 1, 2])
+        for path in paths:
+            self.addCleanup(self.cloner.drop_database, path)
+
+        self.assertEqual(len(paths), 3)
+        self.assertEqual(len(set(paths)), 3)
+        for path in paths:
+            self.assertTrue(os.path.exists(path))
+
+    def test_sqlite_clone_database_failure(self):
+        """A backup failure is reported and leaves no partial file behind."""
+        self.mock_connection.ensure_connection.side_effect = Exception("boom")
+
+        with self.assertRaises(DatabaseCloneException) as cm:
+            self.cloner.clone_database(1)
+
+        self.assertIn("Failed to clone SQLite database", str(cm.exception))
+
     def test_sqlite_drop_database(self):
-        """Test SQLite drop database logs message."""
-        with patch('django_concurrent_test.db.logger') as mock_logger:
-            self.cloner.drop_database('test_db')
-            
-            mock_logger.info.assert_called_with("SQLite: Skipping database drop for test_db")
-    
+        """Dropping a SQLite worker database removes its file."""
+        import tempfile
+
+        fd, path = tempfile.mkstemp(suffix='.db')
+        os.close(fd)
+        self.assertTrue(os.path.exists(path))
+
+        self.cloner.drop_database(path)
+
+        self.assertFalse(os.path.exists(path))
+
     @patch('os.path.exists')
     def test_sqlite_database_exists(self, mock_exists):
         """Test SQLite database exists check."""
@@ -253,18 +261,22 @@ class TestSkippingDetectionTestCase(TestCase):
         mock_original_connection = Mock()
         mock_connections.__getitem__.return_value = mock_original_connection
         
-        # Mock result with skipped attribute
-        mock_result = Mock()
-        mock_result.skipped = True
-        
-        with patch.object(self.runner, 'run_suite', return_value=mock_result):
-            with patch('django_concurrent_test.runner.time_limit') as mock_time_limit:
-                mock_time_limit.return_value.__enter__ = Mock()
-                mock_time_limit.return_value.__exit__ = Mock(return_value=None)
-                
-                result = self.runner._run_single_test(mock_test, mock_worker_connection)
-                
-                self.assertEqual(result, 'skip')
+        # A skipped test is classified from the unittest result rather than
+        # inferred from a truthy attribute.
+        import unittest as _unittest
+
+        class _Skipping(_unittest.TestCase):
+            @_unittest.skip('intentionally skipped')
+            def test_skipped(self):
+                pass
+
+        case = _Skipping('test_skipped')
+        result = _unittest.TestResult()
+        case.run(result)
+
+        statuses = self.runner._statuses_from_result(result, [case])
+
+        self.assertEqual(statuses[case][0], 'skip')
     
     @patch('django_concurrent_test.runner.connections')
     def test_test_no_skipping_detection(self, mock_connections):
@@ -328,51 +340,46 @@ class AdaptiveChunkerLoadBalancingTestCase(TestCase):
         self.chunker = AdaptiveChunker()
     
     def test_chunk_based_load_balancing(self):
-        """Test chunk-based load balancing using past test duration stats."""
-        # Create test suites with known timings
-        test_suites = [
-            [Mock(_testMethodName=f'test{i}') for i in range(5)],
-            [Mock(_testMethodName=f'test{i}') for i in range(5, 10)],
-            [Mock(_testMethodName=f'test{i}') for i in range(10, 15)]
-        ]
-        
-        # Set up test classes
-        for suite in test_suites:
-            for test in suite:
-                test.__class__.__module__ = 'test_app.test_module'
-                test.__class__.__name__ = 'TestClass'
-        
-        # Set up historical timings with varying durations
-        self.chunker.timings = {
-            f"test_app.test_module.TestClass.test{i}": i * 0.5  # Increasing durations
-            for i in range(15)
-        }
-        
-        # Test chunking with load balancing
-        chunks = self.chunker.chunk_tests(test_suites, 3)
-        
-        # Verify chunks were created
+        """Chunking balances workers using past test durations.
+
+        Balancing happens at class granularity: every test of a class lands on
+        one worker, so a class is the smallest unit the chunker can move.
+        """
+        import unittest as _unittest
+
+        self.chunker.timings = {}
+
+        # Six single-test classes totalling 12s, which three workers can split
+        # evenly at 4s each.
+        durations = [3.0, 3.0, 2.0, 2.0, 1.0, 1.0]
+        tests = []
+        for index, duration in enumerate(durations):
+            cls = type(
+                f'Balanced{index}',
+                (_unittest.TestCase,),
+                {'test_m': lambda self: None},
+            )
+            cls.__module__ = 'test_app.test_module'
+            self.chunker.timings[
+                f'test_app.test_module.Balanced{index}.test_m'
+            ] = duration
+            tests.append(cls('test_m'))
+
+        chunks = self.chunker.chunk_tests(tests, 3)
+
         self.assertEqual(len(chunks), 3)
-        
-        # Verify load balancing (longer tests should be distributed)
+
         chunk_times = []
         for chunk in chunks:
-            total_time = sum(
-                self.chunker.timings.get(
-                    f"test_app.test_module.TestClass.{test._testMethodName}", 
-                    1.0
-                ) for test in chunk
-            )
-            chunk_times.append(total_time)
-        
-        # Check that chunks are reasonably balanced
-        max_time = max(chunk_times)
-        min_time = min(chunk_times)
-        time_variance = max_time - min_time
-        
-        # Variance should be reasonable (not too large)
-        self.assertLess(time_variance, 5.0)  # Allow some variance
-    
+            chunk_times.append(sum(
+                self.chunker.timings[
+                    f'{t.__class__.__module__}.{t.__class__.__name__}.{t._testMethodName}'
+                ]
+                for t in chunk
+            ))
+
+        self.assertLess(max(chunk_times) - min(chunk_times), 1.0)
+
     def test_adaptive_chunker_performance(self):
         """Test adaptive chunker performance with large test suites."""
         # Create large test suite
@@ -514,6 +521,9 @@ class ConnectionPoolStatsTestCase(TestCase):
             self.assertIn('2_test_db_default', stats['connection_keys'])
 
 
+# Concurrency is opt-in; without this run_tests short-circuits to the
+# sequential path and never reaches the dynamic scaling step.
+@override_settings(CONCURRENT_TEST={'ENABLED': True})
 class IntegrationAdditionalImprovementsTestCase(TestCase):
     """Integration tests for all additional improvements."""
     
@@ -540,36 +550,41 @@ class IntegrationAdditionalImprovementsTestCase(TestCase):
             1: ('test_db_1', Mock())
         }
         
-        # Mock test suites
-        test_suites = [
-            [Mock(), Mock()], 
-            [Mock()]
-        ]
-        
-        with patch.object(self.runner, 'split_suites', return_value=test_suites):
-            with patch.object(self.runner, '_calculate_optimal_workers', return_value=2):
-                with patch.object(self.runner, '_run_concurrent_tests', return_value=0):
-                    with patch('django_concurrent_test.runner.logger') as mock_logger:
-                        result = self.runner.run_tests(['test_app'])
-                        
-                        # Verify all improvements were used
-                        mock_logger.info.assert_any_call("[CONCURRENT] Dynamic scaling: using 2 workers")
-                        self.assertEqual(result, 0)
+        # Two distinct classes so chunking can fill two workers.
+        test_suites = make_tests_from_two_classes()
+
+        with patch.object(self.runner, 'split_suites', return_value=test_suites), \
+                patch.object(self.runner, 'setup_databases', return_value=[]), \
+                patch.object(self.runner, 'teardown_databases'), \
+                patch.object(self.runner, '_calculate_optimal_workers', return_value=2), \
+                patch.object(self.runner, '_run_concurrent_tests', return_value=0):
+            with patch('django_concurrent_test.runner.logger') as mock_logger:
+                result = self.runner.run_tests(['test_app'])
+
+                # Verify all improvements were used
+                mock_logger.info.assert_any_call("[CONCURRENT] Dynamic scaling: using 2 workers")
+                self.assertEqual(result, 0)
     
-    def test_sqlite_fallback_integration(self):
-        """Test SQLite fallback integration."""
+    def test_sqlite_cloner_selected_and_clones(self):
+        """SQLite is a supported backend and clones per worker."""
+        import sqlite3
+
+        source = sqlite3.connect(':memory:')
+        source.execute("CREATE TABLE widget (id INTEGER PRIMARY KEY)")
+        source.commit()
+        self.addCleanup(source.close)
+
         mock_connection = Mock()
         mock_connection.vendor = 'sqlite'
-        
-        # Test that SQLite cloner is returned
+        mock_connection.connection = source
+
         cloner = get_database_cloner(mock_connection)
         self.assertIsInstance(cloner, SQLiteCloner)
-        
-        # Test that SQLite cloner raises appropriate exception
-        with self.assertRaises(DatabaseTemplateException) as cm:
-            cloner.clone_database(1)
-        
-        self.assertIn("SQLite doesn't support database cloning", str(cm.exception))
+
+        worker_db = cloner.clone_database(1)
+        self.addCleanup(cloner.drop_database, worker_db)
+
+        self.assertTrue(os.path.exists(worker_db))
 
 
 if __name__ == '__main__':
