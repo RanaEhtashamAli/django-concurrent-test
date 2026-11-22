@@ -12,7 +12,7 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       # Explicit combinations rather than a product plus excludes: Django 3.2
@@ -21,16 +21,25 @@ jobs:
       # 3.1, which silently installs the wrong Python.
       matrix:
         include:
+          # ubuntu-latest is Ubuntu 26.04, whose tool cache has no Python 3.9,
+          # so the 3.9 legs pin an older image. pyproject declares
+          # requires-python >= 3.9, so dropping them would stop testing the
+          # floor we advertise.
           - python-version: '3.9'
             django-version: '3.2'
+            os: ubuntu-22.04
           - python-version: '3.9'
             django-version: '4.2'
+            os: ubuntu-22.04
           - python-version: '3.11'
             django-version: '4.2'
+            os: ubuntu-latest
           - python-version: '3.11'
             django-version: '5.0'
+            os: ubuntu-latest
           - python-version: '3.12'
             django-version: '5.0'
+            os: ubuntu-latest
 
     steps:
     - uses: actions/checkout@v4
@@ -44,8 +53,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -e ".[test]"
-        pip install "django~=${{ matrix.django-version }}.0"
+        pip install -e ".[test]" "django~=${{ matrix.django-version }}.0"
 
     - name: Show versions
       run: |
@@ -57,10 +65,24 @@ jobs:
     # backend. The PostgreSQL and MySQL cloners are currently covered by unit
     # tests with mocked cursors; real service-backed runs are still missing.
     - name: Run tests
-      run: python -m pytest --tb=short --strict-markers
+      shell: bash
+      run: |
+        set -o pipefail
+        python -m pytest --tb=short --strict-markers -ra 2>&1 | tee pytest-output.txt
 
     - name: Run tests with concurrency enabled
-      run: python -m pytest --concurrent --tb=short --strict-markers
+      shell: bash
+      run: |
+        set -o pipefail
+        python -m pytest --concurrent --tb=short --strict-markers -ra 2>&1 | tee pytest-concurrent-output.txt
+
+    - name: Upload test output on failure
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: pytest-output-py${{ matrix.python-version }}-dj${{ matrix.django-version }}
+        path: pytest-*-output.txt
+        if-no-files-found: ignore
 
     - name: Coverage
       if: matrix.python-version == '3.12'
