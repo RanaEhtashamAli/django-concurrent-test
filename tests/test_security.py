@@ -391,3 +391,23 @@ class PackageMetadataTests(TestCase):
 
         self.assertIsNotNone(declared, "no version found in pyproject.toml")
         self.assertEqual(django_concurrent_test.__version__, declared.group(1))
+
+    def test_no_version_strings_are_hardcoded_elsewhere(self):
+        """Only __init__ and pyproject may spell the version out.
+
+        A third copy was stamped into exported benchmark JSON and silently
+        went stale, reporting 1.0.0 long after the 1.0.1 release.
+        """
+        import re
+        from pathlib import Path
+
+        package = Path(__file__).resolve().parent.parent / 'django_concurrent_test'
+        offenders = []
+        for path in package.glob('*.py'):
+            if path.name == '__init__.py':
+                continue
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                if re.search(r"['\"]\d+\.\d+\.\d+['\"]", line):
+                    offenders.append(f"{path.name}:{number}: {line.strip()}")
+
+        self.assertEqual(offenders, [], "hardcoded version strings: " + str(offenders))

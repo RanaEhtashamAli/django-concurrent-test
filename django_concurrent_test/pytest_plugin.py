@@ -17,6 +17,7 @@ from django.conf import settings
 from django.test import TestCase
 from django.db import connection
 
+from . import __version__
 from .runner import ConcurrentTestRunner
 from .security import validate_database_configuration
 from .exceptions import (
@@ -300,7 +301,7 @@ def _generate_benchmark_json(timings: Dict[str, Any], output_path: str):
         'tests': timings,
         'metadata': {
             'generated_at': time.time(),
-            'version': '1.0.0'
+            'version': __version__
         }
     }
 

@@ -5,7 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - 2026-11-22
+
+### Upgrading
+
+This release adds a guard that **refuses to start** when a configured
+database name looks production-like, so a suite that ran before may now stop
+with `SecurityException`. Names are matched as whole words against `prod`,
+`production`, `live` and `staging`, and any word starting `test` exempts the
+name -- so `myapp_test` and `ci_test` are unaffected, while `staging_db` or
+`myapp_live` will be refused. If that is a false alarm for your naming, set
+`DJANGO_TEST_ALLOW_PRODUCTION_DB=True`.
+
+Also note that `_run_single_test()` now returns a `unittest.TestResult`
+rather than a bool. It is private, but anyone who subclassed the runner and
+overrode or called it will need to adjust.
 
 ### Added
 
@@ -121,7 +135,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each with a comment naming its replacement coverage. Several others were
   self-defeating — patching the function under test, or asserting a log from a
   method they had mocked out — and now patch dependencies instead.
-- Suite: 11 passing to 271.
+- Suite: 11 passing to 272.
 
 ## [1.0.1] - 2026-06-22
 
