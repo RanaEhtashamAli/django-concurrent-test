@@ -19,7 +19,11 @@ from django.db import connection
 
 from .runner import ConcurrentTestRunner
 from .security import validate_database_configuration
-from .exceptions import ConcurrentTestException, TestTimeoutException
+from .exceptions import (
+    ConcurrentTestException,
+    TestTimeoutException,
+    SecurityException,
+)
 from .timing_utils import load_timings, save_timings, filter_timings, merge_timings, import_timings_from_csv, export_timings_to_csv
 
 # Configure logging for concurrent tests
@@ -104,7 +108,14 @@ def pytest_configure(config):
         # creates and destroys the test database itself -- so the production
         # guard has to be applied here as well, or the package's first
         # documented usage would be unguarded.
-        validate_database_configuration()
+        #
+        # Re-raised as UsageError: an exception escaping pytest_configure makes
+        # pytest print an INTERNALERROR traceback, which reads as a crash in
+        # this plugin rather than as a deliberate refusal.
+        try:
+            validate_database_configuration()
+        except SecurityException as exc:
+            raise pytest.UsageError(str(exc)) from exc
 
         # Auto-set the env var so ConcurrentTestRunner knows to run concurrently
         os.environ.setdefault('DJANGO_ENABLE_CONCURRENT', 'True')

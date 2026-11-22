@@ -554,3 +554,27 @@ class PytestPluginGuardTests(TestCase):
             pytest_plugin.pytest_configure(config)
 
         mock_guard.assert_called_once()
+
+    def test_pytest_plugin_refusal_is_a_clean_usage_error(self):
+        """A refusal must read as a refusal, not as a pytest INTERNALERROR.
+
+        Letting SecurityException escape pytest_configure makes pytest dump an
+        INTERNALERROR traceback, which looks like the plugin crashed rather
+        than like the guard doing its job.
+        """
+        import pytest as _pytest
+        from django_concurrent_test import pytest_plugin
+
+        config = MagicMock()
+        config.getoption.side_effect = lambda name, default=None: (
+            True if name == '--concurrent' else default
+        )
+
+        with patch(
+            'django_concurrent_test.pytest_plugin.validate_database_configuration',
+            side_effect=SecurityException("Production-like database name 'prod_main'"),
+        ):
+            with self.assertRaises(_pytest.UsageError) as cm:
+                pytest_plugin.pytest_configure(config)
+
+        self.assertIn("Production-like database name", str(cm.exception))
