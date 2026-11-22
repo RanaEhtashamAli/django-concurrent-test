@@ -85,6 +85,9 @@ export DJANGO_TEST_WORKERS=4
 # Set timeouts
 export DJANGO_TEST_TIMEOUT=300
 export DJANGO_TEST_BENCHMARK=True
+
+# Override the production database guard (see Security Features)
+export DJANGO_TEST_ALLOW_PRODUCTION_DB=True
 ```
 
 ### Django Settings
@@ -312,6 +315,48 @@ validate_environment()
 # Query the auto-detected safe worker count
 worker_count = get_safe_worker_count()
 print(f"Safe worker count: {worker_count}")
+```
+
+### Production Database Guard
+
+Concurrent testing clones databases and drops them again, so the runner
+refuses to start if it looks aimed at a real one. Before any database is
+created it checks every alias in `DATABASES`, and raises `SecurityException`
+if a name looks production-like.
+
+A name is production-like when it starts with `prod_`, or contains
+`production`, `live` or `staging`. Any name containing `test` is exempt, so
+`test_main`, `myapp_test`, `ci_test` and `myapp_testing` all pass. Matching
+is case-insensitive.
+
+Two names are checked per alias, in this order:
+
+- `TEST['NAME']` — the database Django actually creates and destroys, so this
+  is the one that matters most.
+- `NAME` — your real database. Django never touches it during tests, but a
+  production-like value here means the run is misaimed.
+
+Aliases configured with `TEST['MIRROR']` are skipped, since Django neither
+creates nor destroys a mirrored database.
+
+```python
+from django_concurrent_test.security import (
+    is_production_database,
+    validate_database_configuration,
+)
+
+is_production_database('prod_main')   # True
+is_production_database('myapp_test')  # False
+
+# Raises SecurityException if any alias looks production-like
+validate_database_configuration()
+```
+
+The heuristic can be wrong about your naming, so it can be overridden. The
+bypass is logged every time:
+
+```bash
+export DJANGO_TEST_ALLOW_PRODUCTION_DB=True
 ```
 
 ### Resource Monitoring
