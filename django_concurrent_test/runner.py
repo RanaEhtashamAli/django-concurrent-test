@@ -39,6 +39,7 @@ from .exceptions import (
 )
 from .security import (
     validate_environment,
+    validate_database_configuration,
     get_safe_worker_count,
     check_telemetry_disabled,
 )
@@ -580,6 +581,12 @@ class ConcurrentTestRunner(DiscoverRunner):
                 "Set DJANGO_ENABLE_CONCURRENT=True or CONCURRENT_TEST={'ENABLED': True} in settings."
             )
             return self._fallback_to_sequential(test_labels, **kwargs)
+
+        # Deliberately outside the try below, which falls back to a sequential
+        # run on any setup failure.  A sequential run would still let Django
+        # create and drop the configured database, so a production-like
+        # database has to abort the run rather than degrade it.
+        validate_database_configuration()
 
         try:
             check_telemetry_disabled()

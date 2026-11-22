@@ -416,6 +416,44 @@ class ConcurrentTestRunnerIntegrationTests(TestCase):
                 self.assertEqual(result, 0)
                 mock_fallback.assert_called_with(['app1'])
     
+    @patch('django_concurrent_test.runner.validate_database_configuration')
+    def test_run_tests_checks_database_configuration(self, mock_guard):
+        """The guard runs before any database is created."""
+        with patch('django_concurrent_test.runner.get_safe_worker_count', return_value=2):
+            runner = ConcurrentTestRunner()
+            runner.split_suites = MagicMock(return_value=make_tests_from_two_classes())
+            runner.setup_databases = MagicMock(return_value=[])
+            runner.teardown_databases = MagicMock()
+            runner._clone_databases_for_workers = MagicMock(return_value={
+                0: ('test_worker_0', MagicMock()),
+                1: ('test_worker_1', MagicMock()),
+            })
+            runner._teardown_databases = MagicMock()
+            runner._run_concurrent_tests = MagicMock(return_value=0)
+
+            runner.run_tests(['app1'])
+
+        mock_guard.assert_called_once()
+
+    @patch('django_concurrent_test.runner.validate_database_configuration')
+    def test_run_tests_production_database_aborts(self, mock_guard):
+        """A production-like database aborts rather than running sequentially.
+
+        Falling back would still let Django create and destroy that database,
+        so the refusal must propagate out of run_tests.
+        """
+        mock_guard.side_effect = SecurityException("Production-like database name 'prod_main'")
+
+        with patch('django_concurrent_test.runner.get_safe_worker_count', return_value=2):
+            runner = ConcurrentTestRunner()
+            runner.split_suites = MagicMock(return_value=make_tests_from_two_classes())
+
+            with patch.object(runner, '_fallback_to_sequential') as mock_fallback:
+                with self.assertRaises(SecurityException):
+                    runner.run_tests(['app1'])
+
+                mock_fallback.assert_not_called()
+
     @patch('django_concurrent_test.runner.validate_environment')
     def test_run_tests_single_suite(self, mock_validate):
         """Test test run with single test suite."""
