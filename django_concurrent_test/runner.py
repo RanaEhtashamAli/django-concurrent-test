@@ -575,18 +575,18 @@ class ConcurrentTestRunner(DiscoverRunner):
         self.start_time = time.time()
         tests_started = False
 
+        # Before anything else, including the concurrency check: a sequential
+        # run through this runner still has Django create and drop the
+        # configured test database, so the guard must not be reachable only on
+        # the concurrent path.  It is a pure name check and touches no database.
+        validate_database_configuration()
+
         if not self._is_concurrent_enabled():
             logger.info(
                 "[CONCURRENT] Concurrent testing not enabled. "
                 "Set DJANGO_ENABLE_CONCURRENT=True or CONCURRENT_TEST={'ENABLED': True} in settings."
             )
             return self._fallback_to_sequential(test_labels, **kwargs)
-
-        # Deliberately outside the try below, which falls back to a sequential
-        # run on any setup failure.  A sequential run would still let Django
-        # create and drop the configured database, so a production-like
-        # database has to abort the run rather than degrade it.
-        validate_database_configuration()
 
         try:
             check_telemetry_disabled()

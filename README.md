@@ -321,13 +321,26 @@ print(f"Safe worker count: {worker_count}")
 
 Concurrent testing clones databases and drops them again, so the runner
 refuses to start if it looks aimed at a real one. Before any database is
-created it checks every alias in `DATABASES`, and raises `SecurityException`
-if a name looks production-like.
+created it checks every alias in `DATABASES` and raises `SecurityException`
+if a name looks production-like. The check runs on every entry point: the
+test runner (concurrent or not) and `pytest --concurrent`.
 
-A name is production-like when it starts with `prod_`, or contains
-`production`, `live` or `staging`. Any name containing `test` is exempt, so
-`test_main`, `myapp_test`, `ci_test` and `myapp_testing` all pass. Matching
-is case-insensitive.
+Names are matched **whole words**, splitting on anything that is not a letter
+or digit — which includes path separators, so each component of a SQLite path
+is inspected on its own. A name is production-like when any word is exactly
+`prod`, `production`, `live` or `staging`:
+
+| Name | Refused? |
+|---|---|
+| `prod_main`, `myapp_prod`, `billing_prod_db` | yes |
+| `production`, `myapp_live`, `staging_main` | yes |
+| `/var/lib/myapp/prod_main.sqlite3` | yes |
+| `delivery`, `olive_oil`, `product_catalog` | no — `live`/`prod` are not whole words here |
+| `test_main`, `myapp_test`, `ci_test`, `myapp_testing` | no — exempt |
+
+Any name with a word starting `test` is exempt, and that exemption is checked
+first, so `prod_test` counts as a test database. `latest` and `contest` do
+**not** exempt a name — they merely contain "test".
 
 Two names are checked per alias, in this order:
 
@@ -345,15 +358,16 @@ from django_concurrent_test.security import (
     validate_database_configuration,
 )
 
-is_production_database('prod_main')   # True
-is_production_database('myapp_test')  # False
+is_production_database('myapp_prod')   # True
+is_production_database('myapp_test')   # False
+is_production_database('delivery')     # False
 
 # Raises SecurityException if any alias looks production-like
 validate_database_configuration()
 ```
 
-The heuristic can be wrong about your naming, so it can be overridden. The
-bypass is logged every time:
+The heuristic can still be wrong about your naming, so it can be overridden.
+The bypass is logged every time:
 
 ```bash
 export DJANGO_TEST_ALLOW_PRODUCTION_DB=True

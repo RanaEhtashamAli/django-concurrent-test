@@ -33,6 +33,10 @@ ENV_VARS = {
     'ALLOW_PRODUCTION_DB': 'DJANGO_TEST_ALLOW_PRODUCTION_DB',
 }
 
+# Whole words in a database name that mark it as production or
+# near-production. Matched exactly against each word of the name.
+PRODUCTION_DATABASE_TOKENS = frozenset({'prod', 'production', 'live', 'staging'})
+
 def get_env_var(key: str, default: Any = None, var_type: type = str) -> Any:
     """
     Get environment variable with type conversion and validation.
@@ -101,17 +105,23 @@ def is_production_database(name: Optional[str]) -> bool:
     if not name:
         return False
 
-    lowered = str(name).lower()
+    # Match on whole words, not substrings.  Substring matching was wrong in
+    # both directions: it missed the suffix convention ('myapp_prod') and
+    # every SQLite path whose production marker sits in a directory, while
+    # refusing ordinary names like 'delivery' and 'olive_oil'.  Splitting on
+    # non-alphanumerics also splits path separators, so each path component
+    # is inspected on its own.
+    tokens = [token for token in re.split(r'[^a-z0-9]+', str(name).lower()) if token]
 
-    # Anything a developer has labelled a test database is exempt; this covers
-    # test_main, myapp_test, ci_test and myapp_testing.
-    if 'test' in lowered:
+    # Anything a developer has labelled a test database is exempt: 'test',
+    # 'tests' and 'testing' qualify, but 'latest' and 'contest' do not.
+    if any(token.startswith('test') for token in tokens):
         return False
 
-    if lowered.startswith('prod_'):
-        return True
-
-    return any(pattern in lowered for pattern in ('production', 'live', 'staging'))
+    # Exact words only.  Prefix matching here would refuse 'product_catalog'
+    # for starting with 'prod', which is the kind of false alarm that gets the
+    # whole guard switched off.
+    return any(token in PRODUCTION_DATABASE_TOKENS for token in tokens)
 
 def validate_database_configuration() -> None:
     """
@@ -132,6 +142,7 @@ def validate_database_configuration() -> None:
         SecurityException: If a production-like database name is configured.
     """
     allow_production = get_env_bool(ENV_VARS['ALLOW_PRODUCTION_DB'], False)
+    bypassed = False
 
     for alias, config in settings.DATABASES.items():
         test_config = config.get('TEST') or {}
@@ -160,6 +171,7 @@ def validate_database_configuration() -> None:
                     f"{description}; continuing because "
                     f"{ENV_VARS['ALLOW_PRODUCTION_DB']} is set"
                 )
+                bypassed = True
                 break
 
             raise SecurityException(
@@ -169,7 +181,8 @@ def validate_database_configuration() -> None:
                 f"{ENV_VARS['ALLOW_PRODUCTION_DB']}=True to override."
             )
 
-    logger.debug("Database configuration validation passed")
+    if not bypassed:
+        logger.debug("Database configuration validation passed")
 
 def validate_environment() -> None:
     """
@@ -380,13 +393,15 @@ def sanitize_log_output(text: str) -> str:
     Returns:
         Sanitized text
     """
-    # Remove potential secrets
+    # Remove potential secrets.  The key name is captured so the replacement's
+    # \1 has a group to refer to; without the parentheses every substitution
+    # raised re.error: invalid group reference 1.
     sensitive_patterns = [
-        r'password[=:]\s*\S+',
-        r'secret[=:]\s*\S+',
-        r'key[=:]\s*\S+',
-        r'token[=:]\s*\S+',
-        r'api_key[=:]\s*\S+',
+        r'(password)[=:]\s*\S+',
+        r'(secret)[=:]\s*\S+',
+        r'(api_key)[=:]\s*\S+',
+        r'(key)[=:]\s*\S+',
+        r'(token)[=:]\s*\S+',
     ]
 
     sanitized = text

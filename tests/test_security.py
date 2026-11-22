@@ -15,6 +15,7 @@ from django_concurrent_test.exceptions import (
 )
 from django_concurrent_test.security import (
     is_production_database,
+    sanitize_log_output,
     validate_database_configuration,
     validate_environment,
     validate_database_permissions,
@@ -74,6 +75,30 @@ class SecurityValidationTests(TestCase):
 # is covered by tests/test_database.py.
 
 
+class LogSanitizationTests(TestCase):
+    """Secrets must be stripped from log output without raising."""
+
+    def test_redacts_sensitive_values(self):
+        self.assertEqual(sanitize_log_output('password=hunter2'), 'password=***')
+        self.assertEqual(sanitize_log_output('secret: abc123'), 'secret=***')
+        self.assertEqual(sanitize_log_output('token=xyz'), 'token=***')
+
+    def test_is_case_insensitive(self):
+        self.assertEqual(sanitize_log_output('PASSWORD=hunter2'), 'PASSWORD=***')
+
+    def test_leaves_ordinary_text_alone(self):
+        self.assertEqual(
+            sanitize_log_output('connecting to test_main'),
+            'connecting to test_main',
+        )
+
+    def test_redacts_within_a_longer_line(self):
+        self.assertEqual(
+            sanitize_log_output('db url: postgres://u password=hunter2 end'),
+            'db url: postgres://u password=*** end',
+        )
+
+
 class ProductionDatabaseDetectionTests(TestCase):
     """Test production database name detection."""
 
@@ -117,6 +142,32 @@ class ProductionDatabaseDetectionTests(TestCase):
     def test_ordinary_names(self):
         self.assertFalse(is_production_database('myapp'))
         self.assertFalse(is_production_database('scratch_db'))
+
+    def test_production_suffix_and_infix(self):
+        # The suffix convention is at least as common as the prefix one.
+        self.assertTrue(is_production_database('myapp_prod'))
+        self.assertTrue(is_production_database('billing_prod_db'))
+
+    def test_sqlite_paths(self):
+        # For SQLite, NAME is a filesystem path, so the signal can sit in any
+        # path component.
+        self.assertTrue(is_production_database('/var/lib/myapp/prod_main.sqlite3'))
+        self.assertTrue(is_production_database('/srv/prod_billing/app.db'))
+        self.assertFalse(is_production_database('/home/dev/myapp/test_db.sqlite3'))
+
+    def test_words_merely_containing_test_are_not_exempt(self):
+        # 'latest' and 'contest' contain "test" but say nothing about testing.
+        self.assertTrue(is_production_database('latest_live'))
+        self.assertTrue(is_production_database('contest_live'))
+        self.assertTrue(is_production_database('attestation_prod'))
+
+    def test_words_merely_containing_production_patterns_are_safe(self):
+        # A guard that refuses 'delivery_dev' teaches users to disable it.
+        self.assertFalse(is_production_database('delivery'))
+        self.assertFalse(is_production_database('delivery_dev'))
+        self.assertFalse(is_production_database('olive_oil'))
+        self.assertFalse(is_production_database('product_catalog'))
+        self.assertFalse(is_production_database('/home/dev/livestream/db.sqlite3'))
 
 
 class ProductionDatabaseGuardTests(TestCase):

@@ -18,6 +18,7 @@ from django.test import TestCase
 from django.db import connection
 
 from .runner import ConcurrentTestRunner
+from .security import validate_database_configuration
 from .exceptions import ConcurrentTestException, TestTimeoutException
 from .timing_utils import load_timings, save_timings, filter_timings, merge_timings, import_timings_from_csv, export_timings_to_csv
 
@@ -99,6 +100,12 @@ def pytest_configure(config):
         concurrent = False
 
     if concurrent:
+        # This path never calls ConcurrentTestRunner.run_tests -- pytest-django
+        # creates and destroys the test database itself -- so the production
+        # guard has to be applied here as well, or the package's first
+        # documented usage would be unguarded.
+        validate_database_configuration()
+
         # Auto-set the env var so ConcurrentTestRunner knows to run concurrently
         os.environ.setdefault('DJANGO_ENABLE_CONCURRENT', 'True')
 

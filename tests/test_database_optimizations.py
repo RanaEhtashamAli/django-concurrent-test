@@ -80,14 +80,18 @@ class TemplateCachingTests(TestCase):
         # First call should create template
         cloner._ensure_template_database()
 
-        # Verify template creation was called
-        mock_cursor.execute.assert_any_call(
-            "CREATE DATABASE test_main_template "
-            "TEMPLATE test_main WITH OWNER test_user"
-        )
-        mock_cursor.execute.assert_any_call(
-            "UPDATE pg_database SET datistemplate = true "
-            "WHERE datname = 'test_main_template'"
+        # Verify template creation was called.  The template name carries the
+        # schema fingerprint, so a migration yields a different template
+        # rather than silently reusing a stale one.
+        created = [
+            str(c) for c in mock_cursor.execute.call_args_list
+            if 'CREATE DATABASE' in str(c)
+        ]
+        self.assertEqual(len(created), 1, created)
+        self.assertRegex(
+            created[0],
+            r"CREATE DATABASE test_main_template_[0-9a-f]{8} "
+            r"TEMPLATE test_main WITH OWNER test_user",
         )
         
         # Second call should reuse template
@@ -124,7 +128,7 @@ class TemplateCachingTests(TestCase):
         mock_cursor.execute.assert_any_call("CREATE DATABASE test_main_template")
         mock_cursor.execute.assert_any_call(
             "CREATE TABLE test_main_template.table1 "
-            "LIKE test_main.table1 IGNORE DATA"
+            "LIKE test_main.table1"
         )
         
         # Second call should reuse template
@@ -135,6 +139,67 @@ class TemplateCachingTests(TestCase):
         create_calls = [call for call in mock_cursor.execute.call_args_list 
                        if 'CREATE DATABASE' in str(call)]
         self.assertEqual(len(create_calls), 0)
+
+
+class TemplateStalenessTests(TestCase):
+    """A template must never outlive the schema it was cloned from."""
+
+    def setUp(self):
+        from django_concurrent_test.db import (
+            _template_cache,
+            _template_cache_lock,
+            _template_fingerprints,
+        )
+        with _template_cache_lock:
+            _template_cache.clear()
+            _template_fingerprints.clear()
+
+        self.mock_connection = MagicMock()
+        self.mock_connection.vendor = 'postgresql'
+        self.mock_connection.settings_dict = {'NAME': 'test_main', 'USER': 'test_user'}
+        self.cloner = PostgreSQLCloner(self.mock_connection)
+        self.mock_cursor = MagicMock()
+        self.mock_connection.cursor.return_value.__enter__.return_value = self.mock_cursor
+        self.cloner.database_exists = MagicMock(return_value=False)
+
+    def _ensure_with_fingerprint(self, fingerprint):
+        with patch('django_concurrent_test.db.generate_template_fingerprint',
+                   return_value=fingerprint):
+            self.cloner._ensure_template_database()
+        return self.cloner._template_db_name
+
+    def test_template_name_carries_the_fingerprint(self):
+        """The schema version lives in the name, so it is visible server-side."""
+        name = self._ensure_with_fingerprint('abc12345' + '0' * 24)
+
+        self.assertIn('abc12345', name)
+        self.assertTrue(name.startswith('test_main_template_'))
+
+    def test_changed_schema_uses_a_different_template(self):
+        """After a migration the old template cannot be picked up by name.
+
+        The in-process cache is empty on a fresh run, so a same-named template
+        left on the server was previously reused regardless of schema.
+        """
+        first = self._ensure_with_fingerprint('aaaaaaaa' + '0' * 24)
+
+        # Simulate a fresh process: cache empty, old template still on server.
+        from django_concurrent_test.db import _template_cache, _template_fingerprints
+        _template_cache.clear()
+        _template_fingerprints.clear()
+
+        second = self._ensure_with_fingerprint('bbbbbbbb' + '0' * 24)
+
+        self.assertNotEqual(first, second)
+
+    def test_template_is_not_flagged_datistemplate(self):
+        """Flagging it blocks DROP DATABASE and needs superuser rights."""
+        self._ensure_with_fingerprint('abc12345' + '0' * 24)
+
+        executed = [str(c) for c in self.mock_cursor.execute.call_args_list]
+        self.assertFalse(
+            any('datistemplate' in statement for statement in executed), executed
+        )
 
 
 class BatchOperationsTests(TestCase):
@@ -209,10 +274,12 @@ class BatchOperationsTests(TestCase):
         worker_ids = [0, 1]
         result = cloner.clone_databases_batch(worker_ids)
         
-        # Verify transaction was used
-        mock_cursor.execute.assert_any_call("START TRANSACTION")
-        mock_cursor.execute.assert_any_call("COMMIT")
-        
+        # MySQL commits DDL implicitly, so the batch must NOT be wrapped in a
+        # transaction: the ROLLBACK could never undo a CREATE DATABASE.
+        executed = [str(c) for c in mock_cursor.execute.call_args_list]
+        self.assertNotIn("call('START TRANSACTION')", executed)
+        self.assertNotIn("call('COMMIT')", executed)
+
         # Verify databases were created
         expected_names = ['test_main_worker_0', 'test_main_worker_1']
         self.assertEqual(result, expected_names)
@@ -377,6 +444,34 @@ class ThreadSafetyTests(TestCase):
             # Verify pool is empty
             pool_stats = get_connection_pool_stats()
             self.assertEqual(pool_stats['total_connections'], 0)
+
+
+class WorkerAliasEvictionTests(TestCase):
+    """Dynamic worker aliases must really be evicted, not just un-settinged."""
+
+    def test_unregister_worker_alias_evicts_cached_wrapper(self):
+        """A reused alias must not hand back the previous database.
+
+        django.db.connections caches a DatabaseWrapper per alias and consults
+        that cache before settings, so leaving the wrapper behind means the
+        next clone cycle serves connections to the database just dropped.
+        """
+        from django_concurrent_test.db import _unregister_worker_alias
+
+        alias = 'dct_worker_evict_probe'
+
+        def config(name):
+            return {'ENGINE': 'django.db.backends.sqlite3', 'NAME': name}
+
+        with patch.dict(settings.DATABASES, {alias: config('db_a')}, clear=False):
+            first = connections[alias]
+            self.assertEqual(first.settings_dict['NAME'], 'db_a')
+            _unregister_worker_alias(alias)
+
+        with patch.dict(settings.DATABASES, {alias: config('db_b')}, clear=False):
+            self.addCleanup(_unregister_worker_alias, alias)
+            second = connections[alias]
+            self.assertEqual(second.settings_dict['NAME'], 'db_b')
 
 
 class DatabaseIsolationTests(TestCase):

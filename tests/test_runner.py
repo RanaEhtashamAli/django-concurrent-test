@@ -417,6 +417,41 @@ class ConcurrentTestRunnerIntegrationTests(TestCase):
                 mock_fallback.assert_called_with(['app1'])
     
     @patch('django_concurrent_test.runner.validate_database_configuration')
+    def test_guard_runs_even_when_concurrency_disabled(self, mock_guard):
+        """The guard must not depend on concurrency being enabled.
+
+        A sequential run through this runner still has Django create and drop
+        the configured test database, so the check has to happen either way.
+        """
+        with override_settings(CONCURRENT_TEST={'ENABLED': False}):
+            runner = ConcurrentTestRunner()
+            with patch.object(runner, '_fallback_to_sequential', return_value=0):
+                runner.run_tests(['app1'])
+
+        mock_guard.assert_called_once()
+
+    def test_guard_refuses_real_production_settings_end_to_end(self):
+        """Drive the real guard, not a stand-in, and prove nothing is created."""
+        runner = ConcurrentTestRunner()
+
+        with override_settings(DATABASES={
+            'default': {
+                'ENGINE': 'django.db.backends.sqlite3',
+                'NAME': 'test_main',
+                'TEST': {'NAME': 'prod_main'},
+            }
+        }):
+            with patch.object(runner, 'setup_databases') as mock_setup:
+                with patch.object(runner, '_fallback_to_sequential') as mock_fallback:
+                    with self.assertRaises(SecurityException) as cm:
+                        runner.run_tests(['app1'])
+
+                    mock_setup.assert_not_called()
+                    mock_fallback.assert_not_called()
+
+        self.assertIn("Production-like database name", str(cm.exception))
+
+    @patch('django_concurrent_test.runner.validate_database_configuration')
     def test_run_tests_checks_database_configuration(self, mock_guard):
         """The guard runs before any database is created."""
         with patch('django_concurrent_test.runner.get_safe_worker_count', return_value=2):
@@ -497,3 +532,25 @@ class ConcurrentTestRunnerIntegrationTests(TestCase):
 
 if __name__ == '__main__':
     unittest.main() 
+
+class PytestPluginGuardTests(TestCase):
+    """The --concurrent entry point must apply the production guard too."""
+
+    def test_pytest_plugin_guard_runs_on_concurrent_flag(self):
+        """pytest --concurrent never calls run_tests, so it needs its own check.
+
+        On that path pytest-django creates and destroys the test database, so
+        without this the guard would not run on the package's first documented
+        usage.
+        """
+        from django_concurrent_test import pytest_plugin
+
+        config = MagicMock()
+        config.getoption.side_effect = lambda name, default=None: (
+            True if name == '--concurrent' else default
+        )
+
+        with patch('django_concurrent_test.pytest_plugin.validate_database_configuration') as mock_guard:
+            pytest_plugin.pytest_configure(config)
+
+        mock_guard.assert_called_once()

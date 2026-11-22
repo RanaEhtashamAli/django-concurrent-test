@@ -109,8 +109,17 @@ def _unregister_worker_alias(worker_alias: str) -> None:
     try:
         from django.conf import settings as django_settings
         django_settings.DATABASES.pop(worker_alias, None)
-        if worker_alias in connections._connections:
-            del connections._connections[worker_alias]
+
+        # Evict the cached DatabaseWrapper via the handler, which deletes the
+        # attribute off its thread-local store.  Membership-testing
+        # connections._connections instead silently did nothing: that object
+        # is an asgiref Local and is not iterable, so the TypeError was
+        # swallowed below and the wrapper stayed cached -- handing the next
+        # clone cycle a connection to the database just dropped.
+        try:
+            del connections[worker_alias]
+        except (AttributeError, KeyError):
+            pass  # never cached in this thread
     except Exception as e:
         logger.debug(f"Could not clean up alias {worker_alias}: {e}")
 
@@ -164,10 +173,11 @@ class DatabaseCloner:
 
 class PostgreSQLCloner(DatabaseCloner):
     """
-    PostgreSQL database cloner using template0 for optimal performance.
+    PostgreSQL database cloner using CREATE DATABASE ... TEMPLATE.
     
     This cloner implements template caching and batch operations for efficient
-    database cloning in concurrent testing scenarios. It uses TEMPLATE template0
+    database cloning in concurrent testing scenarios. It clones from a cached
+    template database, whose name carries the schema fingerprint,
     to ensure clean schema cloning without data.
     """
     
@@ -212,9 +222,14 @@ class PostgreSQLCloner(DatabaseCloner):
                     logger.info(f"Template version mismatch, refreshing template (old: {cached_fingerprint[:8]}, new: {current_fingerprint[:8]})")
                     self._refresh_template(template_key)
             
-            # Create template database name
-            template_db_name = f"{base_name}_template"
-            
+            # The fingerprint goes in the name, so the schema version is
+            # recorded server-side rather than only in this process.  With a
+            # fixed name, a fresh run found an empty cache, skipped the
+            # fingerprint comparison entirely, and reused whatever template
+            # the previous run had left behind -- so every worker cloned a
+            # pre-migration schema and the suite failed on missing columns.
+            template_db_name = f"{base_name}_template_{current_fingerprint[:8]}"
+
             try:
                 with self.connection.cursor() as cursor:
                     # Check if template already exists
@@ -226,13 +241,12 @@ class PostgreSQLCloner(DatabaseCloner):
                             f"CREATE DATABASE {template_db_name} "
                             f"TEMPLATE {base_name} WITH OWNER {db_user}"
                         )
-                        
-                        # Ensure template is marked as template
-                        cursor.execute(
-                            f"UPDATE pg_database SET datistemplate = true "
-                            f"WHERE datname = '{template_db_name}'"
-                        )
-                        
+
+                        # Deliberately not flagged datistemplate: the flag is
+                        # not needed to clone from a database, it requires
+                        # superuser rights most CI roles lack, and PostgreSQL
+                        # refuses DROP DATABASE on a template, which made a
+                        # stale template unremovable.
                         logger.info(f"Template database {template_db_name} created successfully")
                     else:
                         logger.info(f"Using existing template database: {template_db_name}")
@@ -280,7 +294,7 @@ class PostgreSQLCloner(DatabaseCloner):
     
     def clone_database(self, worker_id):
         """
-        Clone PostgreSQL database using template0 for optimal performance.
+        Clone PostgreSQL database from the cached template database.
         
         Uses a cached template database to create worker databases efficiently.
         The template is created once and reused for all subsequent workers,
@@ -505,10 +519,11 @@ class SQLiteCloner(DatabaseCloner):
 
 class MySQLCloner(DatabaseCloner):
     """
-    MySQL database cloner using schema replication with IGNORE DATA clause.
+    MySQL database cloner using CREATE TABLE ... LIKE schema replication.
     
     This cloner implements template caching and batch operations for efficient
-    database cloning in concurrent testing scenarios. It uses IGNORE DATA to
+    database cloning in concurrent testing scenarios. It uses CREATE TABLE
+    ... LIKE to
     ensure clean schema cloning without data.
     """
     
@@ -559,11 +574,11 @@ class MySQLCloner(DatabaseCloner):
                         )
                         tables = [row[0] for row in cursor.fetchall()]
                         
-                        # Clone schema for each table with IGNORE DATA
+                        # CREATE TABLE ... LIKE copies structure without rows
                         for table in tables:
                             cursor.execute(
                                 f"CREATE TABLE {template_db_name}.{table} "
-                                f"LIKE {base_name}.{table} IGNORE DATA"
+                                f"LIKE {base_name}.{table}"
                             )
                         
                         logger.info(f"MySQL template database {template_db_name} created successfully")
@@ -581,7 +596,7 @@ class MySQLCloner(DatabaseCloner):
     
     def clone_database(self, worker_id):
         """
-        Clone MySQL database using schema replication with IGNORE DATA clause.
+        Clone MySQL database using CREATE TABLE ... LIKE schema replication.
         
         Uses a cached template database to create worker databases efficiently.
         The template is created once and reused for all subsequent workers,
@@ -623,11 +638,11 @@ class MySQLCloner(DatabaseCloner):
                 )
                 tables = [row[0] for row in cursor.fetchall()]
                 
-                # Clone schema for each table with IGNORE DATA
+                # CREATE TABLE ... LIKE copies structure without rows
                 for table in tables:
                     cursor.execute(
                         f"CREATE TABLE {worker_db_name}.{table} "
-                        f"LIKE {self._template_db_name}.{table} IGNORE DATA"
+                        f"LIKE {self._template_db_name}.{table}"
                     )
                 
                 logger.info(f"Created MySQL database: {worker_db_name}")
@@ -666,48 +681,49 @@ class MySQLCloner(DatabaseCloner):
             for worker_id in worker_ids
         ]
         
+        # MySQL commits DDL implicitly, so wrapping these in a transaction
+        # protected nothing and the ROLLBACK was a no-op that left partially
+        # created worker databases behind.  Track what was created and drop it
+        # on failure to get the same all-or-nothing outcome.
+        created: List[str] = []
         try:
             with self.connection.cursor() as cursor:
-                # Start transaction
-                cursor.execute("START TRANSACTION")
-                
-                try:
-                    for db_name in db_names:
-                        # Check if database already exists
-                        if self.database_exists(db_name):
-                            logger.warning(f"Database {db_name} already exists, dropping it")
-                            self.drop_database(db_name)
-                        
-                        # Create new database
-                        cursor.execute(f"CREATE DATABASE {db_name}")
-                        
-                        # Get all tables from template database
+                for db_name in db_names:
+                    # Check if database already exists
+                    if self.database_exists(db_name):
+                        logger.warning(f"Database {db_name} already exists, dropping it")
+                        self.drop_database(db_name)
+
+                    # Create new database
+                    cursor.execute(f"CREATE DATABASE {db_name}")
+                    created.append(db_name)
+
+                    # Get all tables from template database
+                    cursor.execute(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = %s",
+                        [self._template_db_name]
+                    )
+                    tables = [row[0] for row in cursor.fetchall()]
+
+                    # CREATE TABLE ... LIKE copies structure without rows
+                    for table in tables:
                         cursor.execute(
-                            "SELECT table_name FROM information_schema.tables "
-                            "WHERE table_schema = %s",
-                            [self._template_db_name]
+                            f"CREATE TABLE {db_name}.{table} "
+                            f"LIKE {self._template_db_name}.{table}"
                         )
-                        tables = [row[0] for row in cursor.fetchall()]
-                        
-                        # Clone schema for each table with IGNORE DATA
-                        for table in tables:
-                            cursor.execute(
-                                f"CREATE TABLE {db_name}.{table} "
-                                f"LIKE {self._template_db_name}.{table} IGNORE DATA"
-                            )
-                    
-                    # Commit transaction
-                    cursor.execute("COMMIT")
-                    
-                    logger.info(f"Created {len(db_names)} MySQL databases in batch")
-                    return db_names
-                    
-                except Exception as e:
-                    # Rollback on error
-                    cursor.execute("ROLLBACK")
-                    raise e
-                    
+
+            logger.info(f"Created {len(db_names)} MySQL databases in batch")
+            return db_names
+
         except Exception as e:
+            for db_name in created:
+                try:
+                    self.drop_database(db_name)
+                except Exception as cleanup_error:
+                    logger.warning(
+                        f"Failed to clean up {db_name} after batch failure: {cleanup_error}"
+                    )
             raise DatabaseCloneException(
                 f"Failed to clone MySQL databases in batch: {e}"
             ) from e

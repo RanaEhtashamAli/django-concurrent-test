@@ -307,6 +307,76 @@ class MySQLClonerTests(TestCase):
         self.assertFalse(result)
 
 
+class MySQLSyntaxTests(TestCase):
+    """MySQL clone statements must be syntax MySQL actually accepts."""
+
+    def setUp(self):
+        self.mock_connection = MagicMock()
+        self.mock_connection.vendor = 'mysql'
+        self.mock_connection.settings_dict = {'NAME': 'test_main'}
+        self.cloner = MySQLCloner(self.mock_connection)
+        self.cloner._ensure_template_database = MagicMock()
+        self.cloner._template_db_name = 'test_main_template'
+        self.cloner.database_exists = MagicMock(return_value=False)
+
+    @patch('django_concurrent_test.db.get_safe_worker_database_name')
+    def test_clone_uses_plain_create_table_like(self, mock_get_name):
+        """CREATE TABLE ... LIKE copies structure; IGNORE DATA is not MySQL."""
+        mock_get_name.return_value = 'test_main_worker_1'
+        mock_cursor = MagicMock()
+        mock_cursor.fetchall.return_value = [['table1']]
+        self.mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
+
+        self.cloner.clone_database(1)
+
+        executed = [str(c) for c in mock_cursor.execute.call_args_list]
+        self.assertFalse(
+            any('IGNORE DATA' in statement for statement in executed), executed
+        )
+        mock_cursor.execute.assert_any_call(
+            "CREATE TABLE test_main_worker_1.table1 "
+            "LIKE test_main_template.table1"
+        )
+
+    def test_batch_does_not_wrap_create_database_in_a_transaction(self):
+        """MySQL commits DDL implicitly, so the rollback protected nothing."""
+        mock_cursor = MagicMock()
+        mock_cursor.fetchall.return_value = [['table1']]
+        self.mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
+
+        self.cloner.clone_databases_batch([0, 1])
+
+        executed = [str(c) for c in mock_cursor.execute.call_args_list]
+        self.assertNotIn("call('START TRANSACTION')", executed)
+        self.assertNotIn("call('COMMIT')", executed)
+        self.assertFalse(
+            any('IGNORE DATA' in statement for statement in executed), executed
+        )
+
+    def test_batch_drops_what_it_created_when_one_fails(self):
+        """A partial batch must not leak worker databases."""
+        mock_cursor = MagicMock()
+        mock_cursor.fetchall.return_value = [['table1']]
+        self.mock_connection.cursor.return_value.__enter__.return_value = mock_cursor
+        self.cloner.drop_database = MagicMock()
+
+        # Succeed for worker 0, then fail partway through worker 1.
+        calls = {'n': 0}
+
+        def execute(statement, *args):
+            if statement.startswith('CREATE DATABASE'):
+                calls['n'] += 1
+                if calls['n'] == 2:
+                    raise Exception("disk full")
+
+        mock_cursor.execute.side_effect = execute
+
+        with self.assertRaises(DatabaseCloneException):
+            self.cloner.clone_databases_batch([0, 1])
+
+        self.cloner.drop_database.assert_called_once_with('test_main_worker_0')
+
+
 class DatabaseClonerFactoryTests(TestCase):
     """Test database cloner factory function."""
     
