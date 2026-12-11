@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+title: "django-concurrent-test: Isolated-Database Concurrent Testing for Django"
+message: "If you use this software, please cite it as below."
+type: software
+authors:
+  - family-names: "Ali"
+    given-names: "Rana Ehtasham"
+    email: "ranaehtashamali1@gmail.com"
+repository-code: "https://github.com/RanaEhtashamAli/django-concurrent-test"
+repository-artifact: "https://pypi.org/project/django-concurrent-test/"
+url: "https://github.com/RanaEhtashamAli/django-concurrent-test"
+abstract: >-
+  A Django package for safe and configurable concurrent test execution.
+  Each worker runs against an isolated database created by templating, so
+  parallel tests cannot contaminate one another. Includes timing analytics
+  and benchmarking, middleware for detecting race conditions and state
+  mutation under concurrency, dynamic worker scaling and timeout management,
+  connection pooling with resource monitoring, and JUnit XML output for CI.
+  Works through Django's connection abstraction and installs no database
+  driver of its own, so a project keeps the driver it already uses. Collects
+  no telemetry.
+keywords:
+  - "django"
+  - "testing"
+  - "concurrency"
+  - "parallel testing"
+  - "database isolation"
+  - "race conditions"
+  - "continuous integration"
+license: "MIT"
+version: "1.1.0"
+date-released: 2026-12-11

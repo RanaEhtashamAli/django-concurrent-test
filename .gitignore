@@ -58,3 +58,4 @@ config.local.*
 PRODUCTION_READINESS.md
 # === Adaptive chunker timing cache (written to the working directory) ===
 test_timings.json
+poetry.lock
