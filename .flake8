@@ -1,0 +1,22 @@
+[flake8]
+# Match Black, which pyproject.toml configures at 88. flake8's default of 79
+# meant Black and flake8 disagreed on every long line: 444 of the 586
+# findings here were E501 on lines Black had just formatted.
+max-line-length = 88
+
+# Both are cases where Black's output is what PEP 8 now recommends and
+# pycodestyle has not caught up:
+#   E203 whitespace before ':'  -- Black's slice spacing
+#   W503 line break before binary operator -- W504 is the opposite rule and
+#        they cannot both be satisfied; PEP 8 prefers breaking before.
+extend-ignore = E203, W503
+
+exclude =
+    .git,
+    __pycache__,
+    .venv,
+    build,
+    dist,
+    *.egg-info,
+    .mypy_cache,
+    .pytest_cache

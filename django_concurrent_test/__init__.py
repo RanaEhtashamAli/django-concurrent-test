@@ -6,13 +6,13 @@ __version__ = "1.1.1"
 __author__ = "Django Concurrent Test Team"
 __email__ = "dev@example.com"
 
-from .runner import ConcurrentTestRunner
 from .exceptions import (
     DatabaseTemplateException,
-    WorkerTimeout,
     SecurityException,
     UnsupportedDatabase,
+    WorkerTimeout,
 )
+from .runner import ConcurrentTestRunner
 
 __all__ = [
     "ConcurrentTestRunner",
@@ -20,4 +20,4 @@ __all__ = [
     "WorkerTimeout",
     "SecurityException",
     "UnsupportedDatabase",
-] 
+]

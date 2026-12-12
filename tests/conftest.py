@@ -2,11 +2,11 @@
 Pytest configuration and fixtures for django-concurrent-test tests.
 """
 
-import pytest
 import os
 import tempfile
 from unittest.mock import Mock, patch
 
+import pytest
 from django.test.runner import DiscoverRunner
 
 
@@ -40,8 +40,10 @@ def neutralize_global_test_environment():
     runner's own behaviour is what these tests assert on, so the global
     environment toggling is stubbed out here.
     """
-    with patch.object(DiscoverRunner, 'setup_test_environment'), \
-            patch.object(DiscoverRunner, 'teardown_test_environment'):
+    with (
+        patch.object(DiscoverRunner, "setup_test_environment"),
+        patch.object(DiscoverRunner, "teardown_test_environment"),
+    ):
         yield
 
 
@@ -60,7 +62,7 @@ def mock_env(monkeypatch):
         "DJANGO_TEST_TIMEOUT_PER_TEST": "10",
         "DJANGO_TEST_TIMEOUT_PER_WORKER": "30",
         "DJANGO_TEST_TIMEOUT_GLOBAL": "60",
-        "NO_TELEMETRY": "1"
+        "NO_TELEMETRY": "1",
     }
 
 
@@ -70,18 +72,18 @@ def mock_django_settings(monkeypatch):
     mock_settings = Mock()
     mock_settings.DEBUG = False
     mock_settings.DATABASES = {
-        'default': {
-            'ENGINE': 'django.db.backends.postgresql',
-            'NAME': 'test_db',
-            'USER': 'test_user',
-            'PASSWORD': 'test_pass',
-            'HOST': 'localhost',
-            'PORT': '5432',
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": "test_db",
+            "USER": "test_user",
+            "PASSWORD": "test_pass",
+            "HOST": "localhost",
+            "PORT": "5432",
         }
     }
-    mock_settings.PROJECT_NAME = 'test_project'
-    
-    with patch('django.conf.settings', mock_settings):
+    mock_settings.PROJECT_NAME = "test_project"
+
+    with patch("django.conf.settings", mock_settings):
         yield mock_settings
 
 
@@ -89,14 +91,14 @@ def mock_django_settings(monkeypatch):
 def mock_connection():
     """Mock database connection for testing."""
     mock_conn = Mock()
-    mock_conn.vendor = 'postgresql'
+    mock_conn.vendor = "postgresql"
     mock_conn.settings_dict = {
-        'ENGINE': 'django.db.backends.postgresql',
-        'NAME': 'test_db',
-        'USER': 'test_user',
-        'PASSWORD': 'test_pass',
-        'HOST': 'localhost',
-        'PORT': '5432',
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": "test_db",
+        "USER": "test_user",
+        "PASSWORD": "test_pass",
+        "HOST": "localhost",
+        "PORT": "5432",
     }
     mock_conn.cursor.return_value.__enter__.return_value = Mock()
     return mock_conn
@@ -105,12 +107,12 @@ def mock_connection():
 @pytest.fixture
 def temp_timing_file():
     """Create a temporary timing file for testing."""
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
         f.write('{"test1": 1.5, "test2": 2.0}')
         temp_file = f.name
-    
+
     yield temp_file
-    
+
     # Cleanup
     try:
         os.unlink(temp_file)
@@ -122,19 +124,19 @@ def temp_timing_file():
 def mock_psutil():
     """Mock psutil for memory-based scaling tests."""
     mock_memory = Mock()
-    mock_memory.available = 8 * (1024 ** 3)  # 8GB available
-    
+    mock_memory.available = 8 * (1024**3)  # 8GB available
+
     mock_psutil = Mock()
     mock_psutil.virtual_memory.return_value = mock_memory
-    
-    with patch('django_concurrent_test.runner.psutil', mock_psutil):
+
+    with patch("django_concurrent_test.runner.psutil", mock_psutil):
         yield mock_psutil
 
 
 @pytest.fixture
 def mock_logger():
     """Mock logger for testing."""
-    with patch('django_concurrent_test.runner.logger') as mock_logger:
+    with patch("django_concurrent_test.runner.logger") as mock_logger:
         yield mock_logger
 
 
@@ -142,9 +144,9 @@ def mock_logger():
 def sample_test_suites():
     """Sample test suites for testing."""
     return [
-        [Mock(_testMethodName=f'test{i}') for i in range(5)],
-        [Mock(_testMethodName=f'test{i}') for i in range(5, 10)],
-        [Mock(_testMethodName=f'test{i}') for i in range(10, 15)]
+        [Mock(_testMethodName=f"test{i}") for i in range(5)],
+        [Mock(_testMethodName=f"test{i}") for i in range(5, 10)],
+        [Mock(_testMethodName=f"test{i}") for i in range(10, 15)],
     ]
 
 
@@ -152,9 +154,9 @@ def sample_test_suites():
 def mock_worker_connections():
     """Mock worker connections for testing."""
     return {
-        0: ('test_db_0', Mock()),
-        1: ('test_db_1', Mock()),
-        2: ('test_db_2', Mock())
+        0: ("test_db_0", Mock()),
+        1: ("test_db_1", Mock()),
+        2: ("test_db_2", Mock()),
     }
 
 
@@ -162,7 +164,7 @@ def mock_worker_connections():
 def mock_test_metrics():
     """Mock test metrics for testing."""
     from django_concurrent_test.runner import TestMetrics
-    
+
     return [
         TestMetrics(
             test_id="test_app.test_module.TestClass.test1",
@@ -173,7 +175,7 @@ def mock_test_metrics():
             reads=8,
             memory_usage=50.0,
             status="success",
-            worker_id=0
+            worker_id=0,
         ),
         TestMetrics(
             test_id="test_app.test_module.TestClass.test2",
@@ -184,8 +186,8 @@ def mock_test_metrics():
             reads=12,
             memory_usage=75.0,
             status="success",
-            worker_id=1
-        )
+            worker_id=1,
+        ),
     ]
 
 
@@ -193,7 +195,7 @@ def mock_test_metrics():
 def mock_worker_metrics():
     """Mock worker metrics for testing."""
     from django_concurrent_test.runner import WorkerMetrics
-    
+
     return [
         WorkerMetrics(
             worker_id=0,
@@ -209,7 +211,7 @@ def mock_worker_metrics():
             memory_peak=100.0,
             connection_errors=0,
             retry_count=0,
-            database_name="test_db_0"
+            database_name="test_db_0",
         ),
         WorkerMetrics(
             worker_id=1,
@@ -225,8 +227,8 @@ def mock_worker_metrics():
             memory_peak=120.0,
             connection_errors=1,
             retry_count=1,
-            database_name="test_db_1"
-        )
+            database_name="test_db_1",
+        ),
     ]
 
 
@@ -235,58 +237,44 @@ def ci_environment(monkeypatch):
     """Mock CI environment for testing."""
     monkeypatch.setenv("CI", "true")
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    return {
-        "CI": "true",
-        "GITHUB_ACTIONS": "true"
-    }
+    return {"CI": "true", "GITHUB_ACTIONS": "true"}
 
 
 @pytest.fixture
 def production_environment(monkeypatch):
     """Mock production environment for testing."""
     monkeypatch.setenv("DJANGO_ENV", "production")
-    return {
-        "DJANGO_ENV": "production"
-    }
+    return {"DJANGO_ENV": "production"}
 
 
 @pytest.fixture
 def debug_environment(monkeypatch):
     """Mock debug environment for testing."""
     monkeypatch.setenv("DJANGO_DEBUG", "True")
-    return {
-        "DJANGO_DEBUG": "True"
-    }
+    return {"DJANGO_DEBUG": "True"}
 
 
 @pytest.fixture
 def mock_template_cache():
     """Mock template cache for testing."""
-    cache = {
-        'test_db_test_user': 'test_db_template'
-    }
-    fingerprints = {
-        'test_db_test_user': 'abc12345'
-    }
-    
-    with patch('django_concurrent_test.db._template_cache', cache):
-        with patch('django_concurrent_test.db._template_fingerprints', fingerprints):
-            yield {
-                'cache': cache,
-                'fingerprints': fingerprints
-            }
+    cache = {"test_db_test_user": "test_db_template"}
+    fingerprints = {"test_db_test_user": "abc12345"}
+
+    with patch("django_concurrent_test.db._template_cache", cache):
+        with patch("django_concurrent_test.db._template_fingerprints", fingerprints):
+            yield {"cache": cache, "fingerprints": fingerprints}
 
 
 @pytest.fixture
 def mock_connection_pool():
     """Mock connection pool for testing."""
     pool = {
-        '0_test_db_0_default': Mock(),
-        '1_test_db_1_default': Mock(),
-        '2_test_db_2_default': Mock()
+        "0_test_db_0_default": Mock(),
+        "1_test_db_1_default": Mock(),
+        "2_test_db_2_default": Mock(),
     }
-    
-    with patch('django_concurrent_test.db._connection_pool', pool):
+
+    with patch("django_concurrent_test.db._connection_pool", pool):
         yield pool
 
 
@@ -298,7 +286,7 @@ def sample_timing_data():
         "test_app.test_module.TestClass.test2": 2.0,
         "test_app.test_module.TestClass.test3": 0.8,
         "test_app.test_module.TestClass.test4": 3.2,
-        "test_app.test_module.TestClass.test5": 1.1
+        "test_app.test_module.TestClass.test5": 1.1,
     }
 
 
@@ -313,7 +301,7 @@ def mock_pytest_session():
     session.start_time = 1000.0
     session.end_time = 1010.0
     session.worker_count = 2
-    session.database_names = ['test_db_0', 'test_db_1']
+    session.database_names = ["test_db_0", "test_db_1"]
     return session
 
 
@@ -325,4 +313,4 @@ def mock_pytest_item():
     item.worker_id = 0
     item.database_name = "test_db_0"
     item.config.worker_id = "worker_0"
-    return item 
+    return item

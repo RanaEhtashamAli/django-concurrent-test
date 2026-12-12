@@ -5,37 +5,37 @@ This module provides security validation, environment checks, and safety
 measures to ensure the concurrent testing package operates securely.
 """
 
+import logging
 import os
 import re
-import sys
-import logging
-import psutil
-from typing import Optional, Dict, Any, List
 from contextlib import contextmanager
+from typing import Any, Dict, Optional
 
+import psutil
 from django.conf import settings
 from django.db import connection
 
-from .exceptions import SecurityException, PermissionException
+from .exceptions import PermissionException, SecurityException
 
 logger = logging.getLogger(__name__)
 
 # Environment variable names
 ENV_VARS = {
-    'ENABLE_CONCURRENT': 'DJANGO_ENABLE_CONCURRENT',
-    'WORKER_COUNT': 'DJANGO_TEST_WORKERS',
-    'TIMEOUT': 'DJANGO_TEST_TIMEOUT',
-    'BENCHMARK': 'DJANGO_TEST_BENCHMARK',
-    'TELEMETRY': 'DJANGO_TEST_TELEMETRY',
-    'DEBUG': 'DJANGO_DEBUG',
-    'DATABASE_URL': 'DATABASE_URL',
-    'SECRET_KEY': 'DJANGO_SECRET_KEY',
-    'ALLOW_PRODUCTION_DB': 'DJANGO_TEST_ALLOW_PRODUCTION_DB',
+    "ENABLE_CONCURRENT": "DJANGO_ENABLE_CONCURRENT",
+    "WORKER_COUNT": "DJANGO_TEST_WORKERS",
+    "TIMEOUT": "DJANGO_TEST_TIMEOUT",
+    "BENCHMARK": "DJANGO_TEST_BENCHMARK",
+    "TELEMETRY": "DJANGO_TEST_TELEMETRY",
+    "DEBUG": "DJANGO_DEBUG",
+    "DATABASE_URL": "DATABASE_URL",
+    "SECRET_KEY": "DJANGO_SECRET_KEY",
+    "ALLOW_PRODUCTION_DB": "DJANGO_TEST_ALLOW_PRODUCTION_DB",
 }
 
 # Whole words in a database name that mark it as production or
 # near-production. Matched exactly against each word of the name.
-PRODUCTION_DATABASE_TOKENS = frozenset({'prod', 'production', 'live', 'staging'})
+PRODUCTION_DATABASE_TOKENS = frozenset({"prod", "production", "live", "staging"})
+
 
 def get_env_var(key: str, default: Any = None, var_type: type = str) -> Any:
     """
@@ -58,7 +58,7 @@ def get_env_var(key: str, default: Any = None, var_type: type = str) -> Any:
         if var_type == bool:
             # Handle boolean conversion
             if isinstance(value, str):
-                return value.lower() in ('true', '1', 'yes', 'on')
+                return value.lower() in ("true", "1", "yes", "on")
             return bool(value)
         elif var_type == int:
             return int(value)
@@ -67,24 +67,32 @@ def get_env_var(key: str, default: Any = None, var_type: type = str) -> Any:
         else:
             return str(value)
     except (ValueError, TypeError) as e:
-        logger.warning(f"Failed to convert environment variable {key}={value} to {var_type.__name__}: {e}")
+        logger.warning(
+            f"Failed to convert environment variable {key}={value} to "
+            f"{var_type.__name__}: {e}"
+        )
         return default
+
 
 def get_env_bool(key: str, default: bool = False) -> bool:
     """Get boolean environment variable."""
     return get_env_var(key, default, bool)
 
+
 def get_env_int(key: str, default: int = 0) -> int:
     """Get integer environment variable."""
     return get_env_var(key, default, int)
+
 
 def get_env_float(key: str, default: float = 0.0) -> float:
     """Get float environment variable."""
     return get_env_var(key, default, float)
 
-def get_env_str(key: str, default: str = '') -> str:
+
+def get_env_str(key: str, default: str = "") -> str:
     """Get string environment variable."""
     return get_env_var(key, default, str)
+
 
 def is_production_database(name: Optional[str]) -> bool:
     """
@@ -111,17 +119,18 @@ def is_production_database(name: Optional[str]) -> bool:
     # refusing ordinary names like 'delivery' and 'olive_oil'.  Splitting on
     # non-alphanumerics also splits path separators, so each path component
     # is inspected on its own.
-    tokens = [token for token in re.split(r'[^a-z0-9]+', str(name).lower()) if token]
+    tokens = [token for token in re.split(r"[^a-z0-9]+", str(name).lower()) if token]
 
     # Anything a developer has labelled a test database is exempt: 'test',
     # 'tests' and 'testing' qualify, but 'latest' and 'contest' do not.
-    if any(token.startswith('test') for token in tokens):
+    if any(token.startswith("test") for token in tokens):
         return False
 
     # Exact words only.  Prefix matching here would refuse 'product_catalog'
     # for starting with 'prod', which is the kind of false alarm that gets the
     # whole guard switched off.
     return any(token in PRODUCTION_DATABASE_TOKENS for token in tokens)
+
 
 def validate_database_configuration() -> None:
     """
@@ -141,20 +150,20 @@ def validate_database_configuration() -> None:
     Raises:
         SecurityException: If a production-like database name is configured.
     """
-    allow_production = get_env_bool(ENV_VARS['ALLOW_PRODUCTION_DB'], False)
+    allow_production = get_env_bool(ENV_VARS["ALLOW_PRODUCTION_DB"], False)
     bypassed = False
 
     for alias, config in settings.DATABASES.items():
-        test_config = config.get('TEST') or {}
+        test_config = config.get("TEST") or {}
 
         # Django does not create or destroy a mirrored database.
-        if test_config.get('MIRROR'):
+        if test_config.get("MIRROR"):
             logger.debug(f"Skipping mirrored database alias '{alias}'")
             continue
 
         candidates = (
-            ("TEST['NAME']", test_config.get('NAME')),
-            ('NAME', config.get('NAME')),
+            ("TEST['NAME']", test_config.get("NAME")),
+            ("NAME", config.get("NAME")),
         )
 
         for setting_name, value in candidates:
@@ -184,6 +193,7 @@ def validate_database_configuration() -> None:
     if not bypassed:
         logger.debug("Database configuration validation passed")
 
+
 def validate_environment() -> None:
     """
     Validate the environment for concurrent testing.
@@ -198,7 +208,7 @@ def validate_environment() -> None:
     logger.info("Validating environment for concurrent testing")
 
     # Validate worker count if explicitly configured
-    worker_count = get_env_int(ENV_VARS['WORKER_COUNT'], 0)
+    worker_count = get_env_int(ENV_VARS["WORKER_COUNT"], 0)
     if worker_count > 0:
         max_workers = get_safe_worker_count()
         if worker_count > max_workers:
@@ -207,13 +217,14 @@ def validate_environment() -> None:
             )
 
     # Validate timeout
-    timeout = get_env_int(ENV_VARS['TIMEOUT'], 300)
+    timeout = get_env_int(ENV_VARS["TIMEOUT"], 300)
     if timeout <= 0 or timeout > 3600:
         raise SecurityException(
             f"Invalid timeout value: {timeout} (must be 1-3600 seconds)"
         )
 
     logger.info("Environment validation passed")
+
 
 def usable_cpu_count() -> int:
     """
@@ -267,7 +278,7 @@ def get_safe_worker_count() -> int:
 
         # Get available memory
         memory = psutil.virtual_memory()
-        memory_gb = memory.available / (1024 ** 3)
+        memory_gb = memory.available / (1024**3)
 
         # Calculate based on memory (assume 512MB per worker)
         memory_based_workers = max(1, int(memory_gb / 0.5))
@@ -285,14 +296,18 @@ def get_safe_worker_count() -> int:
 
         # Apply hard limits
         max_workers = min(safe_workers, 16)  # Absolute maximum
-        min_workers = max(max_workers, 1)    # At least 1
+        min_workers = max(max_workers, 1)  # At least 1
 
-        logger.info(f"Calculated safe worker count: {min_workers} (CPU: {cpu_count}, Memory: {memory_gb:.1f}GB)")
+        logger.info(
+            f"Calculated safe worker count: {min_workers} (CPU: {cpu_count}, Memory: "
+            f"{memory_gb:.1f}GB)"
+        )
         return min_workers
 
     except Exception as e:
         logger.warning(f"Failed to calculate worker count: {e}, using default")
         return 4
+
 
 def check_telemetry_disabled() -> None:
     """
@@ -301,12 +316,15 @@ def check_telemetry_disabled() -> None:
     Raises:
         SecurityException: If telemetry is enabled
     """
-    telemetry_enabled = get_env_bool(ENV_VARS['TELEMETRY'], False)
+    telemetry_enabled = get_env_bool(ENV_VARS["TELEMETRY"], False)
 
     if telemetry_enabled:
-        raise SecurityException("Telemetry is enabled - this package does not collect telemetry data")
+        raise SecurityException(
+            "Telemetry is enabled - this package does not collect telemetry data"
+        )
 
     logger.debug("Telemetry check passed")
+
 
 def validate_database_config() -> None:
     """
@@ -315,19 +333,22 @@ def validate_database_config() -> None:
     Raises:
         SecurityException: If database configuration is invalid
     """
-    database_url = get_env_str(ENV_VARS['DATABASE_URL'])
+    database_url = get_env_str(ENV_VARS["DATABASE_URL"])
 
     if not database_url:
         raise SecurityException("Database URL is not configured")
 
     # Check for supported database backends
-    supported_backends = ['postgresql', 'mysql', 'sqlite']
-    backend_found = any(backend in database_url.lower() for backend in supported_backends)
+    supported_backends = ["postgresql", "mysql", "sqlite"]
+    backend_found = any(
+        backend in database_url.lower() for backend in supported_backends
+    )
 
     if not backend_found:
         raise SecurityException(f"Unsupported database backend in URL: {database_url}")
 
     logger.info("Database configuration validation passed")
+
 
 def check_system_resources() -> Dict[str, Any]:
     """
@@ -343,20 +364,20 @@ def check_system_resources() -> Dict[str, Any]:
 
         # Memory information
         memory = psutil.virtual_memory()
-        memory_available_gb = memory.available / (1024 ** 3)
-        memory_total_gb = memory.total / (1024 ** 3)
+        memory_available_gb = memory.available / (1024**3)
+        memory_total_gb = memory.total / (1024**3)
 
         # Disk information
-        disk = psutil.disk_usage('/')
-        disk_free_gb = disk.free / (1024 ** 3)
+        disk = psutil.disk_usage("/")
+        disk_free_gb = disk.free / (1024**3)
 
         resources = {
-            'cpu_count': cpu_count,
-            'cpu_percent': cpu_percent,
-            'memory_available_gb': memory_available_gb,
-            'memory_total_gb': memory_total_gb,
-            'disk_free_gb': disk_free_gb,
-            'safe_worker_count': get_safe_worker_count()
+            "cpu_count": cpu_count,
+            "cpu_percent": cpu_percent,
+            "memory_available_gb": memory_available_gb,
+            "memory_total_gb": memory_total_gb,
+            "disk_free_gb": disk_free_gb,
+            "safe_worker_count": get_safe_worker_count(),
         }
 
         logger.info(f"System resources: {resources}")
@@ -365,6 +386,7 @@ def check_system_resources() -> Dict[str, Any]:
     except Exception as e:
         logger.warning(f"Failed to check system resources: {e}")
         return {}
+
 
 def validate_file_permissions(path: str) -> None:
     """
@@ -386,7 +408,9 @@ def validate_file_permissions(path: str) -> None:
 
         # Check for world-writable files
         if mode & 0o002:  # World writable
-            raise SecurityException(f"Unsafe file permissions on {path}: world writable")
+            raise SecurityException(
+                f"Unsafe file permissions on {path}: world writable"
+            )
 
         # Check for group writable files (warn only)
         if mode & 0o020:  # Group writable
@@ -394,6 +418,7 @@ def validate_file_permissions(path: str) -> None:
 
     except Exception as e:
         logger.warning(f"Failed to validate file permissions for {path}: {e}")
+
 
 @contextmanager
 def security_context():
@@ -413,7 +438,7 @@ def security_context():
         validate_database_config()
 
         # Check system resources
-        resources = check_system_resources()
+        check_system_resources()
 
         logger.info("Security context activated")
         yield
@@ -423,6 +448,7 @@ def security_context():
         raise
     finally:
         logger.info("Security context deactivated")
+
 
 def sanitize_log_output(text: str) -> str:
     """
@@ -438,17 +464,17 @@ def sanitize_log_output(text: str) -> str:
     # \1 has a group to refer to; without the parentheses every substitution
     # raised re.error: invalid group reference 1.
     sensitive_patterns = [
-        r'(password)[=:]\s*\S+',
-        r'(secret)[=:]\s*\S+',
-        r'(api_key)[=:]\s*\S+',
-        r'(key)[=:]\s*\S+',
-        r'(token)[=:]\s*\S+',
+        r"(password)[=:]\s*\S+",
+        r"(secret)[=:]\s*\S+",
+        r"(api_key)[=:]\s*\S+",
+        r"(key)[=:]\s*\S+",
+        r"(token)[=:]\s*\S+",
     ]
 
     sanitized = text
 
     for pattern in sensitive_patterns:
-        sanitized = re.sub(pattern, r'\1=***', sanitized, flags=re.IGNORECASE)
+        sanitized = re.sub(pattern, r"\1=***", sanitized, flags=re.IGNORECASE)
 
     return sanitized
 
@@ -460,9 +486,9 @@ def sanitize_database_name(name: str) -> str:
     Allows only alphanumeric characters and underscores, truncated to 63
     characters (PostgreSQL max identifier length).
     """
-    sanitized = re.sub(r'[^a-zA-Z0-9_]', '_', name)
+    sanitized = re.sub(r"[^a-zA-Z0-9_]", "_", name)
     if sanitized and sanitized[0].isdigit():
-        sanitized = '_' + sanitized
+        sanitized = "_" + sanitized
     return sanitized[:63]
 
 
@@ -490,21 +516,22 @@ def validate_database_permissions() -> None:
     """
     try:
         vendor = connection.vendor
-        if vendor == 'postgresql':
+        if vendor == "postgresql":
             with connection.cursor() as cursor:
                 cursor.execute(
-                    "SELECT has_database_privilege(current_user, current_database(), 'CREATE')"
+                    "SELECT has_database_privilege(current_user, current_database(), "
+                    "'CREATE')"
                 )
                 result = cursor.fetchone()
                 if not result or not result[0]:
                     raise PermissionException(
                         "Current PostgreSQL user lacks CREATE DATABASE privilege"
                     )
-        elif vendor == 'mysql':
+        elif vendor == "mysql":
             with connection.cursor() as cursor:
                 cursor.execute("SHOW GRANTS FOR CURRENT_USER()")
                 grants = " ".join(str(row) for row in cursor.fetchall())
-                if 'CREATE' not in grants and 'ALL' not in grants:
+                if "CREATE" not in grants and "ALL" not in grants:
                     raise PermissionException(
                         "Current MySQL user lacks CREATE privilege"
                     )
