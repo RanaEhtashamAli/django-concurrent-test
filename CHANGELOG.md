@@ -89,7 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Notes
 
-- No API change. 278 tests pass on Python 3.9 with Django 3.2 and 4.2, and
+- No API change. 285 tests pass on Python 3.9 with Django 3.2 and 4.2, and
   on 3.12 with Django 5.0, both with and without `--concurrent`, and also
   under a simulated 2-vCPU runner where three of them used to fail.
 

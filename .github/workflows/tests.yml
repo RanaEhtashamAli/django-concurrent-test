@@ -197,14 +197,44 @@ jobs:
       # Uses the gh CLI preinstalled on the runner, with the real tag name.
       # The previous version tagged v${{ github.run_number }} and attached
       # asset paths built from that number, which never matched a real file.
+      #
+      # Tolerates a release that already exists, so re-running this job, or
+      # tagging after creating the release by hand, uploads the artifacts
+      # instead of failing.
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        gh release create "$GITHUB_REF_NAME" dist/* \
-          --title "$GITHUB_REF_NAME" \
-          --notes "See CHANGELOG.md for the changes in this release."
+        # Release notes from this version's changelog section, so the body
+        # says what changed rather than pointing at a file. Zenodo archives
+        # this text as the record description when the repo is enabled there.
+        NOTES=$(awk -v tag="${GITHUB_REF_NAME#v}" '
+          $0 ~ "^## \\[" tag "\\]" { on = 1; next }
+          on && /^## \[/ { exit }
+          on { print }
+        ' CHANGELOG.md)
+        if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
+          NOTES="See CHANGELOG.md for the changes in this release."
+        fi
+
+        if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          echo "Release $GITHUB_REF_NAME exists; uploading artifacts to it."
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+        else
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "$GITHUB_REF_NAME" \
+            --notes "$NOTES"
+        fi
 
     - name: Publish to PyPI
+      # Skipped when no token is configured, so tagging after a manual
+      # `twine upload` still gives a green run and a GitHub release rather
+      # than failing on a credential that was never needed.
+      #
+      # skip-existing because PyPI refuses a duplicate filename outright: a
+      # re-run of this job, or a tag pushed after the files are already up,
+      # would otherwise fail on a version that published perfectly well.
+      if: ${{ secrets.PYPI_API_TOKEN != '' }}
       uses: pypa/gh-action-pypi-publish@release/v1
       with:
         password: ${{ secrets.PYPI_API_TOKEN }}
+        skip-existing: true
