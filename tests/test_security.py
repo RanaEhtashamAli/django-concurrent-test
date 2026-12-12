@@ -13,6 +13,8 @@ from django_concurrent_test.exceptions import (
     SecurityException,
 )
 from django_concurrent_test.security import (
+    MAX_IDENTIFIER_LENGTH,
+    assert_safe_identifier,
     check_telemetry_disabled,
     get_safe_worker_count,
     get_safe_worker_database_name,
@@ -456,25 +458,47 @@ if __name__ == "__main__":
 class PackageMetadataTests(TestCase):
     """Keep the declared version in one place."""
 
-    def test_dunder_version_matches_pyproject(self):
-        """__version__ and pyproject.toml must agree.
+    def test_pyproject_reads_the_version_from_the_package(self):
+        """pyproject.toml must not spell the version out a second time.
 
-        They drifted once already: the 1.0.1 release bumped pyproject.toml and
-        left __version__ at 1.0.0, so anything reporting the installed version
-        was wrong.
+        The two drifted once already: the 1.0.1 release bumped
+        pyproject.toml and left __version__ at 1.0.0, so anything reporting
+        the installed version was wrong. The fix was to declare the version
+        dynamic and have the build read the package attribute, which this
+        test pins -- reintroducing a literal `version = "..."` is what the
+        drift looked like, so it fails here.
         """
         import re
         from pathlib import Path
 
+        text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
+
+        self.assertIsNone(
+            re.search(r'^version\s*=\s*"[^"]+"', text, re.MULTILINE),
+            "pyproject.toml spells the version out; it should be dynamic",
+        )
+        self.assertIn('dynamic = ["version"]', text)
+        self.assertIn('version = {attr = "django_concurrent_test.__version__"}', text)
+
+    def test_dunder_version_matches_the_distribution_metadata(self):
+        """__version__ and the installed metadata must agree.
+
+        This is the invariant that actually matters to a caller: a bug
+        report or a compatibility check reads one of the two, and they must
+        not disagree. Skipped when the package is not installed, since there
+        is then no metadata to compare against.
+        """
+        from importlib.metadata import PackageNotFoundError
+        from importlib.metadata import version as dist_version
+
         import django_concurrent_test
 
-        pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
-        declared = re.search(
-            r'^version\s*=\s*"([^"]+)"', pyproject.read_text(), re.MULTILINE
-        )
+        try:
+            installed = dist_version("django-concurrent-test")
+        except PackageNotFoundError:  # pragma: no cover - running from a tree
+            self.skipTest("django-concurrent-test is not installed")
 
-        self.assertIsNotNone(declared, "no version found in pyproject.toml")
-        self.assertEqual(django_concurrent_test.__version__, declared.group(1))
+        self.assertEqual(django_concurrent_test.__version__, installed)
 
     def test_no_version_strings_are_hardcoded_elsewhere(self):
         """Only __init__ and pyproject may spell the version out.
@@ -523,3 +547,33 @@ class PackageMetadataTests(TestCase):
                 declared,
                 f"{driver} must be an optional extra, not a runtime dependency",
             )
+
+
+class SafeIdentifierTests(TestCase):
+    """assert_safe_identifier guards the names that reach SQL directly."""
+
+    def test_accepts_a_plain_identifier(self):
+        self.assertEqual(assert_safe_identifier("test_db_worker_1"), "test_db_worker_1")
+
+    def test_refuses_a_name_carrying_a_statement(self):
+        with self.assertRaises(SecurityException):
+            assert_safe_identifier("test_db; DROP DATABASE prod")
+
+    def test_refuses_punctuation_and_leading_digits(self):
+        for bad in ("test-db", "test db", '"test_db"', "1db"):
+            with self.subTest(name=bad):
+                with self.assertRaises(SecurityException):
+                    assert_safe_identifier(bad)
+
+    def test_refuses_a_name_over_the_identifier_limit(self):
+        with self.assertRaises(SecurityException):
+            assert_safe_identifier("d" * (MAX_IDENTIFIER_LENGTH + 1))
+
+    def test_refuses_a_non_string(self):
+        with self.assertRaises(SecurityException):
+            assert_safe_identifier(None)
+
+    def test_the_message_says_what_the_name_was_for(self):
+        with self.assertRaises(SecurityException) as caught:
+            assert_safe_identifier("bad-name", "template database name")
+        self.assertIn("template database name", str(caught.exception))

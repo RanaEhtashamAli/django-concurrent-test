@@ -4,7 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "django-concurrent-test"
-version = "1.1.1"
+# Read from django_concurrent_test.__version__ rather than written here.
+# Two hand-maintained copies is how a sibling package shipped a wheel whose
+# __version__ disagreed with its own metadata.
+dynamic = ["version"]
 description = "Production-ready Django package for safe and configurable concurrent testing with isolated databases, timing analytics, and concurrency simulation middleware"
 readme = "README.md"
 license = "MIT"
@@ -81,6 +84,9 @@ Changelog = "https://github.com/RanaEhtashamAli/django-concurrent-test/blob/main
 
 [tool.setuptools]
 packages = ["django_concurrent_test"]
+
+[tool.setuptools.dynamic]
+version = {attr = "django_concurrent_test.__version__"}
 
 [tool.setuptools.package-data]
 "*" = ["*.txt", "*.md"]

@@ -46,6 +46,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `__version__` said 1.1.0 while `pyproject.toml` said 1.1.1. The test that
   exists to catch exactly this drift caught it.
 
+### Security
+
+- **Two `HIGH` and four `MEDIUM` bandit findings, and ten lower ones.** The
+  schema fingerprint used MD5; it is now SHA-256. Three places interpolated
+  a database name into a `WHERE datname = '...'` comparison instead of
+  binding it, and now bind it. `xml.etree.ElementTree` builds the JUnit
+  report and never parses anything, which is now stated at the import
+  rather than left for a reader to establish.
+
+- **A database name read from `settings.DATABASES` reached `CREATE
+  DATABASE` and `DROP DATABASE` unchecked.** Worker names go through
+  `get_safe_worker_database_name()`, which sanitises; the *template* name
+  did not — it was built as `f"{db_config['NAME']}_template..."`. An
+  identifier cannot be passed as a bound parameter, so the new
+  `security.assert_safe_identifier()` refuses a name that is not a plain
+  SQL identifier, and both template paths and both `drop_database()`
+  implementations now call it.
+
+### Changed
+
+- **The `lint` job in CI gates again.** It carried
+  `continue-on-error: true`, so every run reported success while the steps
+  inside it failed: 1909 flake8 findings, 16 bandit findings and 126 mypy
+  errors. All five steps — flake8, black, isort, mypy, bandit — now pass,
+  the flag is removed, and a regression fails the run. A `.flake8` file was
+  added to settle the 88-vs-79 line-length disagreement with Black.
+
+- **The package is annotated throughout**, to the strict settings
+  `pyproject.toml` already asked for (`disallow_untyped_defs`,
+  `warn_return_any`, `warn_unreachable`). Beyond annotations this caught:
+  a `psutil = None` fallback that made both of its own `is None` guards
+  read as dead code; `PrometheusMetrics.metrics` values inferred as
+  `object` and then appended to and summed; a timing cache returning
+  `json.load()` output straight out under a declared `dict[str, float]`;
+  and a query-time accumulator initialised to `0` while holding floats.
+
+- The version is declared in one place, `django_concurrent_test/__init__.py`,
+  and read from there by the build (`dynamic = ["version"]`). It had been
+  written out by hand there and in `pyproject.toml`, which is how the two
+  came apart in the first place — see the last entry under Fixed.
+
 ### Notes
 
 - No API change. 278 tests pass on Python 3.9 with Django 3.2 and 4.2, and

@@ -99,11 +99,11 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
-    # Reports style and typing problems without gating a release. The codebase
-    # has a large backlog here (flake8 and black both complain widely), and
-    # blocking on it would mean no release can ship until that is cleared.
-    # Remove continue-on-error once the backlog is gone.
-    continue-on-error: true
+    # Gates, like the test legs. This job used to carry
+    # continue-on-error: true because of a backlog -- 1909 flake8 findings,
+    # 16 bandit findings and 126 mypy errors -- which meant a run reported
+    # success while the steps inside it failed. The backlog is cleared, so
+    # the flag is gone and a regression here now fails the run.
     steps:
     - uses: actions/checkout@v4
 

@@ -20,6 +20,7 @@ from .exceptions import (
     UnsupportedDatabase,
 )
 from .security import (
+    assert_safe_identifier,
     get_safe_worker_database_name,
     validate_database_permissions,
 )
@@ -203,7 +204,13 @@ class PostgreSQLCloner(DatabaseCloner):
         """
 
         db_config = self.connection.settings_dict
-        base_name = db_config["NAME"]
+        # Checked here rather than trusted: unlike the worker names, which
+        # go through get_safe_worker_database_name(), this one is read
+        # straight out of settings.DATABASES and is interpolated into
+        # CREATE DATABASE and DROP DATABASE below. An identifier cannot be
+        # bound as a parameter, so the only defence is to refuse a name
+        # that is not a plain identifier.
+        base_name = assert_safe_identifier(db_config["NAME"], "database name")
         db_user = db_config.get("USER", "postgres")
         template_key = f"{base_name}_{db_user}"
 
@@ -445,7 +452,10 @@ class PostgreSQLCloner(DatabaseCloner):
                 )
 
                 # Drop the database
-                cursor.execute(f"DROP DATABASE IF EXISTS {db_name}")
+                cursor.execute(
+                    f"DROP DATABASE IF EXISTS "
+                    f"{assert_safe_identifier(db_name, 'database name')}"
+                )
                 logger.info(f"Dropped PostgreSQL database: {db_name}")
 
         except Exception as e:
@@ -560,7 +570,9 @@ class MySQLCloner(DatabaseCloner):
         """
 
         db_config = self.connection.settings_dict
-        base_name = db_config["NAME"]
+        # See the PostgreSQL cloner: read from settings, interpolated into
+        # SQL as an identifier, so it is checked at the point it is read.
+        base_name = assert_safe_identifier(db_config["NAME"], "database name")
         template_key = f"{base_name}_mysql"
 
         with _template_cache_lock:
@@ -766,7 +778,10 @@ class MySQLCloner(DatabaseCloner):
         # can point at a different database than this cloner was built for.
         try:
             with self.connection.cursor() as cursor:
-                cursor.execute(f"DROP DATABASE IF EXISTS {db_name}")
+                cursor.execute(
+                    f"DROP DATABASE IF EXISTS "
+                    f"{assert_safe_identifier(db_name, 'database name')}"
+                )
                 logger.info(f"Dropped MySQL database: {db_name}")
 
         except Exception as e:
