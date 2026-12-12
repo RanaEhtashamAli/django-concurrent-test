@@ -161,11 +161,18 @@ jobs:
         ! /tmp/installcheck/bin/pip list | grep -iE 'psycopg|mysqlclient'
 
     - name: Confirm the tag matches the package version
+      # Read off the wheel that was just built, which is the only thing that
+      # can disagree with the tag in a way that matters -- it is what gets
+      # published. This used to grep `version = "..."` out of
+      # pyproject.toml, which stopped existing when the version became
+      # dynamic, so the check died with AttributeError on a None match and
+      # took the release with it.
       if: startsWith(github.ref, 'refs/tags/v')
       run: |
-        PKG=$(python -c "import re;print(re.search(r'^version = \"([^\"]+)\"', open('pyproject.toml').read(), re.M).group(1))")
+        PKG=$(/tmp/installcheck/bin/python -c \
+          "import importlib.metadata as m; print(m.version('django-concurrent-test'))")
         TAG=${GITHUB_REF_NAME#v}
-        echo "package=$PKG tag=$TAG"
+        echo "built wheel=$PKG tag=$TAG"
         test "$PKG" = "$TAG"
 
     - name: Upload build artifacts
