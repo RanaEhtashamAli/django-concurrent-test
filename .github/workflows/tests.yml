@@ -184,6 +184,12 @@ jobs:
     permissions:
       contents: write   # create the GitHub release
       id-token: write   # allows PyPI Trusted Publishing if configured
+    env:
+      # Computed here, not in the step's `if`: the secrets context is not
+      # available in a step-level condition, and using it there is a
+      # workflow-file error that fails the run before any job starts. It is
+      # allowed in a job-level env, and env is allowed in the condition.
+      HAS_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN != '' }}
     steps:
     - uses: actions/checkout@v4
 
@@ -233,7 +239,7 @@ jobs:
       # skip-existing because PyPI refuses a duplicate filename outright: a
       # re-run of this job, or a tag pushed after the files are already up,
       # would otherwise fail on a version that published perfectly well.
-      if: ${{ secrets.PYPI_API_TOKEN != '' }}
+      if: env.HAS_PYPI_TOKEN == 'true'
       uses: pypa/gh-action-pypi-publish@release/v1
       with:
         password: ${{ secrets.PYPI_API_TOKEN }}
