@@ -23,6 +23,7 @@ from django_concurrent_test.security import (
     get_safe_worker_database_name,
     check_telemetry_disabled,
     get_safe_worker_count,
+    usable_cpu_count,
 )
 
 
@@ -37,11 +38,20 @@ class SecurityValidationTests(TestCase):
                 del os.environ[key]
     
     def test_validate_environment_accepts_sane_settings(self):
-        """A worker count and timeout inside the limits pass validation."""
-        with patch.dict(os.environ, {'DJANGO_TEST_WORKERS': '2',
-                                     'DJANGO_TEST_TIMEOUT': '300'}):
-            # Should not raise any exception
-            validate_environment()
+        """A worker count and timeout inside the limits pass validation.
+
+        get_safe_worker_count is patched for the same reason its sibling
+        below patches it: the real one reads the host's CPUs and memory, so
+        leaving it unpatched made the assertion "2 workers is sane" a claim
+        about whatever machine ran the suite. It failed on every 2-vCPU CI
+        runner while passing on a developer laptop.
+        """
+        with patch('django_concurrent_test.security.get_safe_worker_count',
+                   return_value=4):
+            with patch.dict(os.environ, {'DJANGO_TEST_WORKERS': '2',
+                                         'DJANGO_TEST_TIMEOUT': '300'}):
+                # Should not raise any exception
+                validate_environment()
 
     def test_validate_environment_rejects_excessive_workers(self):
         """A worker count above the machine's safe ceiling is refused."""
@@ -322,14 +332,15 @@ class TelemetryTests(TestCase):
 class WorkerCountTests(TestCase):
     """Test worker count validation and generation."""
 
-    # get_safe_worker_count derives its answer from psutil (physical cores and
-    # available memory), not os.cpu_count, and it does not read
-    # DJANGO_TEST_WORKERS -- the runner applies that override itself.
+    # get_safe_worker_count combines two limits: the CPUs available to this
+    # process (usable_cpu_count) and available memory at 0.5 GB per worker.
+    # It does not read DJANGO_TEST_WORKERS -- the runner applies that
+    # override itself.
 
+    @patch('django_concurrent_test.security.usable_cpu_count', return_value=8)
     @patch('django_concurrent_test.security.psutil')
-    def test_get_safe_worker_count_uses_cpu_and_memory(self, mock_psutil):
+    def test_get_safe_worker_count_uses_cpu_and_memory(self, mock_psutil, _cpus):
         """The count is the lower of the CPU- and memory-derived limits."""
-        mock_psutil.cpu_count.return_value = 8
         mock_psutil.virtual_memory.return_value = MagicMock(
             available=16 * (1024 ** 3)
         )
@@ -337,10 +348,10 @@ class WorkerCountTests(TestCase):
         # CPU gives int(8 * 0.75) = 6; memory gives 16 / 0.5 = 32.
         self.assertEqual(get_safe_worker_count(), 6)
 
+    @patch('django_concurrent_test.security.usable_cpu_count', return_value=16)
     @patch('django_concurrent_test.security.psutil')
-    def test_get_safe_worker_count_memory_bound(self, mock_psutil):
+    def test_get_safe_worker_count_memory_bound(self, mock_psutil, _cpus):
         """Low memory caps the count below what the CPUs would allow."""
-        mock_psutil.cpu_count.return_value = 16
         mock_psutil.virtual_memory.return_value = MagicMock(
             available=1 * (1024 ** 3)
         )
@@ -348,22 +359,87 @@ class WorkerCountTests(TestCase):
         # Memory gives int(1 / 0.5) = 2, below the CPU-derived 12.
         self.assertEqual(get_safe_worker_count(), 2)
 
+    @patch('django_concurrent_test.security.usable_cpu_count', return_value=128)
     @patch('django_concurrent_test.security.psutil')
-    def test_get_safe_worker_count_hard_ceiling(self, mock_psutil):
+    def test_get_safe_worker_count_hard_ceiling(self, mock_psutil, _cpus):
         """However large the machine, the count is capped at 16."""
-        mock_psutil.cpu_count.return_value = 128
         mock_psutil.virtual_memory.return_value = MagicMock(
             available=512 * (1024 ** 3)
         )
 
         self.assertEqual(get_safe_worker_count(), 16)
 
+    @patch('django_concurrent_test.security.usable_cpu_count', return_value=2)
     @patch('django_concurrent_test.security.psutil')
-    def test_get_safe_worker_count_falls_back_on_error(self, mock_psutil):
-        """If the machine cannot be inspected, a conservative default is used."""
-        mock_psutil.cpu_count.side_effect = Exception("no /proc")
+    def test_two_cpus_still_get_two_workers(self, mock_psutil, _cpus):
+        """A two-CPU machine must not be told to run a single worker.
 
+        int(2 * 0.75) is 1, so the plain 75% rule reduced the most common CI
+        runner size to one worker -- at which point the runner takes its
+        sequential fallback and this package does nothing. Three tests in
+        this suite failed on CI for that reason and passed locally.
+        """
+        mock_psutil.virtual_memory.return_value = MagicMock(
+            available=8 * (1024 ** 3)
+        )
+
+        self.assertEqual(get_safe_worker_count(), 2)
+
+    @patch('django_concurrent_test.security.usable_cpu_count', return_value=1)
+    @patch('django_concurrent_test.security.psutil')
+    def test_single_cpu_gets_one_worker(self, mock_psutil, _cpus):
+        """A genuinely single-CPU machine is still allowed exactly one."""
+        mock_psutil.virtual_memory.return_value = MagicMock(
+            available=8 * (1024 ** 3)
+        )
+
+        self.assertEqual(get_safe_worker_count(), 1)
+
+    @patch('django_concurrent_test.security.usable_cpu_count',
+           side_effect=Exception("no /proc"))
+    def test_get_safe_worker_count_falls_back_on_error(self, _cpus):
+        """If the machine cannot be inspected, a conservative default is used."""
         self.assertEqual(get_safe_worker_count(), 4)
+
+
+class UsableCpuCountTests(TestCase):
+    """Test the CPU-count source behind get_safe_worker_count."""
+
+    def test_prefers_scheduler_affinity(self):
+        """A cgroup or taskset limit is the only honest answer in a container.
+
+        psutil reports the host's CPUs even when the process is pinned to a
+        subset, so a container limited to 2 CPUs on a 64-core host would be
+        handed 48 workers.
+        """
+        with patch('django_concurrent_test.security.os.sched_getaffinity',
+                   return_value={0, 1, 2}) as mock_affinity:
+            self.assertEqual(usable_cpu_count(), 3)
+        mock_affinity.assert_called_once_with(0)
+
+    def test_counts_logical_cpus_not_physical_cores(self):
+        """Falls back to logical CPUs where sched_getaffinity is absent.
+
+        The previous implementation asked psutil for *physical* cores. In a
+        VM that returns 1 whatever was allocated, which is what made every
+        2-vCPU runner look single-core.
+        """
+        with patch('django_concurrent_test.security.os.sched_getaffinity',
+                   side_effect=AttributeError), \
+                patch('django_concurrent_test.security.psutil') as mock_psutil:
+            mock_psutil.cpu_count.return_value = 4
+            self.assertEqual(usable_cpu_count(), 4)
+        mock_psutil.cpu_count.assert_called_once_with(logical=True)
+
+    def test_never_returns_zero(self):
+        """Every path is clamped to at least one."""
+        with patch('django_concurrent_test.security.os.sched_getaffinity',
+                   side_effect=AttributeError), \
+                patch('django_concurrent_test.security.psutil') as mock_psutil, \
+                patch('django_concurrent_test.security.os.cpu_count',
+                      return_value=None):
+            mock_psutil.cpu_count.return_value = 0
+            self.assertEqual(usable_cpu_count(), 1)
 
 
 if __name__ == '__main__':

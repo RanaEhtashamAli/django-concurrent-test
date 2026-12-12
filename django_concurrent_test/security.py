@@ -215,6 +215,43 @@ def validate_environment() -> None:
 
     logger.info("Environment validation passed")
 
+def usable_cpu_count() -> int:
+    """
+    Number of CPUs this process may actually run on.
+
+    Deliberately not `psutil.cpu_count(logical=False)`. Physical-core counts
+    are the wrong basis twice over:
+
+    - In a VM or container the physical topology is usually not exposed, so
+      the call reports 1 however many vCPUs were allocated. Every 2-vCPU CI
+      runner looked like a single-core machine.
+    - Test workers spend most of their life blocked on the database, so
+      hyperthreads are real parallelism for this workload. Django's own
+      ``--parallel`` and pytest-xdist's ``-n auto`` both count logical CPUs.
+
+    ``os.sched_getaffinity`` is preferred where it exists because it is the
+    only one of these that respects a cgroup CPU limit or ``taskset``, which
+    is how container runtimes actually restrict a process.
+
+    Returns:
+        CPU count available to this process, at least 1
+    """
+    try:
+        # Linux only; respects cgroups and CPU affinity masks.
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:
+        pass
+
+    try:
+        count = psutil.cpu_count(logical=True)
+        if count:
+            return max(1, count)
+    except Exception:  # pragma: no cover - psutil failing is covered below
+        pass
+
+    return max(1, os.cpu_count() or 1)
+
+
 def get_safe_worker_count() -> int:
     """
     Calculate a safe number of worker processes.
@@ -226,8 +263,7 @@ def get_safe_worker_count() -> int:
         Maximum safe worker count
     """
     try:
-        # Get CPU count
-        cpu_count = psutil.cpu_count(logical=False) or 1
+        cpu_count = usable_cpu_count()
 
         # Get available memory
         memory = psutil.virtual_memory()
@@ -236,8 +272,13 @@ def get_safe_worker_count() -> int:
         # Calculate based on memory (assume 512MB per worker)
         memory_based_workers = max(1, int(memory_gb / 0.5))
 
-        # Calculate based on CPU (use 75% of cores)
+        # Calculate based on CPU, keeping roughly a quarter of the machine in
+        # reserve. The floor matters: int(2 * 0.75) is 1, so without it a
+        # two-CPU machine was told to run a single worker -- which makes this
+        # package do nothing at all on the most common CI runner size.
         cpu_based_workers = max(1, int(cpu_count * 0.75))
+        if cpu_count >= 2:
+            cpu_based_workers = max(2, cpu_based_workers)
 
         # Take the minimum to be safe
         safe_workers = min(memory_based_workers, cpu_based_workers)

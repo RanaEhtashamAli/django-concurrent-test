@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "django-concurrent-test"
-version = "1.1.0"
+version = "1.1.1"
 description = "Production-ready Django package for safe and configurable concurrent testing with isolated databases, timing analytics, and concurrency simulation middleware"
 readme = "README.md"
 license = "MIT"

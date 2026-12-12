@@ -5,6 +5,53 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-12
+
+### Fixed
+
+- **Concurrency was silently disabled on most CI runners and container
+  hosts.** `get_safe_worker_count()` derived its answer from
+  `psutil.cpu_count(logical=False)`, the *physical* core count. In a VM or
+  container the physical topology is usually not exposed, so that call
+  returns 1 however many vCPUs were allocated — and `int(1 * 0.75)` is 0,
+  clamped back to 1. A two-physical-core machine fared no better:
+  `int(2 * 0.75)` is also 1.
+
+  Because the runner uses this value as its default worker count, one worker
+  meant one chunk, which meant `run_tests` took its sequential fallback. The
+  package installed, reported no error, and ran your suite exactly as slowly
+  as before. On a GitHub Actions hosted runner — 2 vCPUs — that was every
+  run.
+
+  The count is now based on the CPUs this process may actually use:
+  `os.sched_getaffinity` where available, since it is the only source that
+  respects a cgroup CPU limit or `taskset`, falling back to logical CPUs.
+  Logical rather than physical is deliberate — test workers spend most of
+  their time blocked on the database, and Django's own `--parallel` and
+  pytest-xdist's `-n auto` both count logical CPUs. A machine with two or
+  more usable CPUs now gets at least two workers; a genuinely single-CPU
+  machine still gets one. The 0.5 GB-per-worker memory limit and the hard
+  ceiling of 16 are unchanged.
+
+  Exposed as `django_concurrent_test.security.usable_cpu_count()` so the
+  value can be inspected and asserted on.
+
+- **Three tests failed on CI and passed locally**, all for the above reason:
+  `test_validate_environment_accepts_sane_settings`,
+  `test_run_tests_success` and `test_full_integration_with_metrics`. The
+  first of those also now patches `get_safe_worker_count`, as its sibling
+  already did — asserting that "2 workers is sane" without controlling that
+  function made it a claim about the host rather than about the code.
+
+- `__version__` said 1.1.0 while `pyproject.toml` said 1.1.1. The test that
+  exists to catch exactly this drift caught it.
+
+### Notes
+
+- No API change. 278 tests pass on Python 3.9 with Django 3.2 and 4.2, and
+  on 3.12 with Django 5.0, both with and without `--concurrent`, and also
+  under a simulated 2-vCPU runner where three of them used to fail.
+
 ## [1.1.0] - 2026-11-22
 
 ### Upgrading

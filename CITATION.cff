@@ -3,9 +3,10 @@ title: "django-concurrent-test: Isolated-Database Concurrent Testing for Django"
 message: "If you use this software, please cite it as below."
 type: software
 authors:
-  - family-names: "Ali"
-    given-names: "Rana Ehtasham"
+  - family-names: "Rana"
+    given-names: "Ehtasham Ali"
     email: "ranaehtashamali1@gmail.com"
+    orcid: "https://orcid.org/0009-0001-0313-5109"
 repository-code: "https://github.com/RanaEhtashamAli/django-concurrent-test"
 repository-artifact: "https://pypi.org/project/django-concurrent-test/"
 url: "https://github.com/RanaEhtashamAli/django-concurrent-test"
@@ -28,5 +29,5 @@ keywords:
   - "race conditions"
   - "continuous integration"
 license: "MIT"
-version: "1.1.0"
+version: "1.1.1"
 date-released: 2026-12-11
