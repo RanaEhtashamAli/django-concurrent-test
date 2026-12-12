@@ -12,20 +12,21 @@ import threading
 import time
 import unittest
 
-# nosec B405 - used only to build the JUnit report (Element, SubElement,
-# indent, tostring). Nothing here parses XML, so the entity-expansion
-# attacks defusedxml exists to stop have no input to arrive on.
+# Used only to build the JUnit report (Element, SubElement, indent, tostring).
+# Nothing here parses XML, so the entity-expansion attacks defusedxml exists to
+# stop have no input to arrive on. The marker below carries no trailing prose:
+# bandit reads words after the test id as further test ids and warns per word.
 import xml.etree.ElementTree as ET  # nosec B405
 
 try:
-    import psutil
+    import psutil as _psutil
 except ImportError:  # pragma: no cover - psutil is a declared dependency
-    psutil = None
+    _psutil = None  # type: ignore[assignment]
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple, cast
 
 from django.conf import settings
 from django.db import connection, connections
@@ -53,6 +54,13 @@ from .security import (
 
 logger = logging.getLogger(__name__)
 
+# psutil is a declared dependency but imported defensively: memory-based worker
+# scaling and the memory metrics are the only things that need it, and both
+# degrade gracefully without it. Typed Any rather than Optional[ModuleType]
+# because every use is an attribute access behind an explicit None check, and a
+# module type would reject both halves of that.
+psutil: Any = _psutil
+
 
 class TestTimeoutError(Exception):
     """Custom timeout exception for test execution."""
@@ -66,7 +74,7 @@ class TestTimeoutError(Exception):
 UNSUCCESSFUL_STATUSES = ("failure", "error")
 
 
-def dotted_test_id(test) -> str:
+def dotted_test_id(test: Any) -> str:
     """Dotted identifier of a test method: ``module.Class.method``.
 
     Named without a ``test_`` prefix deliberately: pytest collects any
@@ -82,19 +90,19 @@ def dotted_test_id(test) -> str:
     return f"{cls.__module__}.{cls.__name__}.{test._testMethodName}"
 
 
-def dotted_class_id(test) -> str:
+def dotted_class_id(test: Any) -> str:
     """Dotted identifier of a test's class: ``module.Class``."""
     cls = test.__class__
     return f"{cls.__module__}.{cls.__name__}"
 
 
-def _count_unsuccessful(test_metrics) -> int:
+def _count_unsuccessful(test_metrics: Iterable[Any]) -> int:
     """Count test metrics whose status should fail the run."""
     return sum(1 for m in test_metrics if m.status in UNSUCCESSFUL_STATUSES)
 
 
 @contextmanager
-def time_limit(seconds):
+def time_limit(seconds: int) -> Iterator[None]:
     """Best-effort timeout for a block of test code.
 
     signal.alarm only fires on the main thread, so this preempts a hung test
@@ -108,7 +116,7 @@ def time_limit(seconds):
         yield
         return
 
-    def signal_handler(signum, frame):
+    def signal_handler(signum: int, frame: Any) -> None:
         raise TestTimeoutError(f"Operation timed out after {seconds} seconds")
 
     old_handler = signal.signal(signal.SIGALRM, signal_handler)
@@ -169,12 +177,19 @@ class AdaptiveChunker:
         try:
             if os.path.exists(self.timing_file):
                 with open(self.timing_file, "r") as f:
-                    return json.load(f)
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    return loaded
+                logger.warning(
+                    "Ignoring %s: expected a JSON object, found %s",
+                    self.timing_file,
+                    type(loaded).__name__,
+                )
         except Exception as e:
             logger.warning(f"Failed to load test timings: {e}")
         return {}
 
-    def _save_timings(self):
+    def _save_timings(self) -> None:
         """Save current timings to file.
 
         Merged over whatever is on disk rather than overwritten: a run covering
@@ -193,7 +208,7 @@ class AdaptiveChunker:
         except Exception as e:
             logger.warning(f"Failed to save test timings: {e}")
 
-    def update_timing(self, test_id: str, duration: float):
+    def update_timing(self, test_id: str, duration: float) -> None:
         """Update timing for a test."""
         with self._lock:
             # Exponential moving average with alpha=0.3
@@ -264,12 +279,12 @@ class AdaptiveChunker:
 class ConnectionManager:
     """Thread-safe connection management with health checks and recycling."""
 
-    def __init__(self):
-        self._connections = {}
+    def __init__(self) -> None:
+        self._connections: Dict[int, Any] = {}
         # last_check starts at creation time, not 0: a freshly cloned worker
         # connection has just been opened, and defaulting to 0 made the
         # interval check always fire, costing a SELECT 1 on every first use.
-        self._connection_stats = defaultdict(
+        self._connection_stats: Dict[int, Dict[str, float]] = defaultdict(
             lambda: {"operations": 0, "last_check": time.time()}
         )
         self._lock = threading.Lock()
@@ -281,7 +296,7 @@ class ConnectionManager:
     @contextmanager
     def use_connection(
         self, worker_id: int, database_name: str, connection_obj: BaseDatabaseWrapper
-    ):
+    ) -> Iterator[BaseDatabaseWrapper]:
         """Context manager for connection switching with health checks."""
         original_connection = connections["default"]
 
@@ -303,7 +318,7 @@ class ConnectionManager:
 
     def record_operations(
         self, worker_id: int, connection_obj: BaseDatabaseWrapper, count: int = 1
-    ):
+    ) -> None:
         """Charge `count` operations to a worker, recycling its connection if due.
 
         Split out of use_connection so callers that know the real query count
@@ -328,7 +343,7 @@ class ConnectionManager:
 
     def _health_check(
         self, connection_obj: BaseDatabaseWrapper, worker_id: Optional[int] = None
-    ):
+    ) -> None:
         """Perform connection health check."""
         try:
             with connection_obj.cursor() as cursor:
@@ -346,7 +361,9 @@ class ConnectionManager:
             logger.warning(f"Connection health check failed: {e}")
             raise WorkerRetryException(f"Connection health check failed: {e}")
 
-    def _recycle_connection(self, worker_id: int, connection_obj: BaseDatabaseWrapper):
+    def _recycle_connection(
+        self, worker_id: int, connection_obj: BaseDatabaseWrapper
+    ) -> None:
         """Recycle connection by closing and reconnecting."""
         try:
             connection_obj.close()
@@ -372,7 +389,7 @@ class JUnitReporter:
 
     def __init__(self, output_file: str):
         self.output_file = output_file
-        self.test_results = []
+        self.test_results: List[Dict[str, Any]] = []
 
     def add_test_result(
         self,
@@ -381,7 +398,7 @@ class JUnitReporter:
         duration: float,
         error_message: Optional[str] = None,
         worker_id: Optional[int] = None,
-    ):
+    ) -> None:
         """Add a test result."""
         self.test_results.append(
             {
@@ -393,7 +410,7 @@ class JUnitReporter:
             }
         )
 
-    def generate_report(self):
+    def generate_report(self) -> None:
         """Generate JUnit XML report."""
         if not self.output_file:
             return
@@ -468,8 +485,12 @@ class JUnitReporter:
 class PrometheusMetrics:
     """Prometheus metrics collection."""
 
-    def __init__(self):
-        self.metrics = {
+    def __init__(self) -> None:
+        # Deliberately heterogeneous: the five "_seconds"/"_total" sample keys
+        # hold lists that get averaged, while the two error counters are plain
+        # running ints. Tests index this dict by key, so it stays one mapping
+        # rather than being split into samples and counters.
+        self.metrics: Dict[str, Any] = {
             "test_duration_seconds": [],
             "test_queries_total": [],
             "test_writes_total": [],
@@ -480,14 +501,14 @@ class PrometheusMetrics:
         }
         self._lock = threading.Lock()
 
-    def record_test_metrics(self, metrics: TestMetrics):
+    def record_test_metrics(self, metrics: TestMetrics) -> None:
         """Record metrics for a single test."""
         with self._lock:
             self.metrics["test_duration_seconds"].append(metrics.duration)
             self.metrics["test_queries_total"].append(metrics.queries)
             self.metrics["test_writes_total"].append(metrics.writes)
 
-    def record_worker_metrics(self, metrics: WorkerMetrics):
+    def record_worker_metrics(self, metrics: WorkerMetrics) -> None:
         """Record metrics for a worker."""
         with self._lock:
             self.metrics["worker_duration_seconds"].append(
@@ -544,7 +565,7 @@ class ConcurrentTestRunner(DiscoverRunner):
     - Template database caching
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
 
         # Read from settings.CONCURRENT_TEST dict (Improvement F)
@@ -619,16 +640,16 @@ class ConcurrentTestRunner(DiscoverRunner):
         self.prometheus_metrics = PrometheusMetrics()
 
         # Performance tracking
-        self.start_time = None
-        self.end_time = None
-        self.worker_results = {}
-        self.test_metrics = []
-        self.worker_metrics = []
+        self.start_time: Optional[float] = None
+        self.end_time: Optional[float] = None
+        self.worker_results: Dict[int, Dict[str, Any]] = {}
+        self.test_metrics: List[TestMetrics] = []
+        self.worker_metrics: List[WorkerMetrics] = []
         self._total_test_count = 0
 
         # Thread safety
         self._lock = threading.Lock()
-        self._template_cache = {}
+        self._template_cache: Dict[str, Any] = {}
         self._template_cache_lock = threading.Lock()
 
     def _is_concurrent_enabled(self) -> bool:
@@ -640,9 +661,9 @@ class ConcurrentTestRunner(DiscoverRunner):
         ):
             return True
         concurrent_cfg = getattr(settings, "CONCURRENT_TEST", {})
-        return concurrent_cfg.get("ENABLED", False)
+        return bool(concurrent_cfg.get("ENABLED", False))
 
-    def run_tests(self, test_labels, **kwargs):
+    def run_tests(self, test_labels: Any, **kwargs: Any) -> int:
         """
         Run tests concurrently with enhanced metrics and reporting.
 
@@ -801,7 +822,7 @@ class ConcurrentTestRunner(DiscoverRunner):
             )
             return self._fallback_to_sequential(test_labels, **kwargs)
 
-    def split_suites(self, test_labels):
+    def split_suites(self, test_labels: Any) -> List[Any]:
         """
         Split test labels into suites for parallel execution.
 
@@ -944,7 +965,7 @@ class ConcurrentTestRunner(DiscoverRunner):
             logger.warning(f"[CONCURRENT] Memory-based scaling failed: {e}")
             return self.max_workers
 
-    def _teardown_databases(self, worker_connections):
+    def _teardown_databases(self, worker_connections: Dict[int, Any]) -> None:
         """
         Teardown test databases and connections.
 
@@ -971,7 +992,9 @@ class ConcurrentTestRunner(DiscoverRunner):
                     f"[CONCURRENT] Failed to clear connection pool: {pool_error}"
                 )
 
-    def _run_concurrent_tests(self, test_suites, worker_connections):
+    def _run_concurrent_tests(
+        self, test_suites: List[Any], worker_connections: Dict[int, Any]
+    ) -> int:
         """
         Run tests concurrently with enhanced features.
 
@@ -1047,7 +1070,7 @@ class ConcurrentTestRunner(DiscoverRunner):
 
         return failures
 
-    def _collect_worker_result(self, worker_id, result) -> int:
+    def _collect_worker_result(self, worker_id: int, result: Dict[str, Any]) -> int:
         """Record one worker's result and metrics, returning its failure count."""
         with self._lock:
             self.worker_results[worker_id] = result
@@ -1075,11 +1098,15 @@ class ConcurrentTestRunner(DiscoverRunner):
                         test_metric.worker_id,
                     )
 
-            return result.get("failures", 0)
+            return int(result.get("failures", 0))
 
     def _run_worker_tests_with_retry(
-        self, test_suite, database_name, worker_connection, worker_id
-    ):
+        self,
+        test_suite: Any,
+        database_name: str,
+        worker_connection: Any,
+        worker_id: int,
+    ) -> Dict[str, Any]:
         """
         Run tests for a worker with retry mechanism.
 
@@ -1152,8 +1179,12 @@ class ConcurrentTestRunner(DiscoverRunner):
         }
 
     def _run_worker_tests(
-        self, test_suite, database_name, worker_connection, worker_id
-    ):
+        self,
+        test_suite: Any,
+        database_name: str,
+        worker_connection: Any,
+        worker_id: int,
+    ) -> Dict[str, Any]:
         """
         Run tests for a specific worker with enhanced metrics.
 
@@ -1169,7 +1200,7 @@ class ConcurrentTestRunner(DiscoverRunner):
         start_time = time.time()
         test_metrics = []
         total_queries = 0
-        total_query_time = 0
+        total_query_time = 0.0
         total_writes = 0
         total_reads = 0
         connection_errors = 0
@@ -1381,7 +1412,9 @@ class ConcurrentTestRunner(DiscoverRunner):
                 ),
             }
 
-    def _run_single_test(self, suite_or_test, worker_connection):
+    def _run_single_test(
+        self, suite_or_test: Any, worker_connection: Any
+    ) -> unittest.TestResult:
         """Run a TestSuite (or single test) using its worker DB connection.
 
         Returns:
@@ -1406,7 +1439,9 @@ class ConcurrentTestRunner(DiscoverRunner):
             connections["default"] = original_connection
 
     @staticmethod
-    def _statuses_from_result(result, class_tests):
+    def _statuses_from_result(
+        result: Any, class_tests: List[Any]
+    ) -> Dict[Any, Tuple[str, Optional[str]]]:
         """Map each test of a class to its (status, error_message) outcome.
 
         Statuses are 'success', 'failure', 'error' or 'skip'.  Entries that
@@ -1414,7 +1449,7 @@ class ConcurrentTestRunner(DiscoverRunner):
         level error, which unittest records against an _ErrorHolder — would
         otherwise be dropped, so they mark the whole class as errored.
         """
-        by_id = {}
+        by_id: Dict[str, Tuple[str, Optional[str]]] = {}
         for bucket, status in (
             (getattr(result, "errors", None) or [], "error"),
             (getattr(result, "failures", None) or [], "failure"),
@@ -1427,7 +1462,7 @@ class ConcurrentTestRunner(DiscoverRunner):
                     test_id = str(test)
                 by_id.setdefault(test_id, (status, info))
 
-        statuses = {}
+        statuses: Dict[Any, Tuple[str, Optional[str]]] = {}
         matched = set()
         for test in class_tests:
             outcome = by_id.get(test.id())
@@ -1457,12 +1492,12 @@ class ConcurrentTestRunner(DiscoverRunner):
             return 0.0
         try:
             process = psutil.Process()
-            return process.memory_info().rss / 1024 / 1024  # Convert to MB
+            return float(process.memory_info().rss) / 1024 / 1024  # -> MB
         except Exception as e:
             logger.warning(f"Failed to get memory usage: {e}")
             return 0.0
 
-    def _handle_worker_timeout(self, worker_id: int):
+    def _handle_worker_timeout(self, worker_id: int) -> None:
         """Handle worker timeout."""
         logger.error(f"[CONCURRENT] Worker {worker_id} timed out after {self.timeout}s")
 
@@ -1492,7 +1527,7 @@ class ConcurrentTestRunner(DiscoverRunner):
                 ),
             }
 
-    def _handle_worker_error(self, worker_id: int, error: str):
+    def _handle_worker_error(self, worker_id: int, error: str) -> None:
         """Handle worker error."""
         with self._lock:
             self.worker_results[worker_id] = {
@@ -1520,7 +1555,7 @@ class ConcurrentTestRunner(DiscoverRunner):
                 ),
             }
 
-    def _generate_benchmark_report(self):
+    def _generate_benchmark_report(self) -> None:
         """Generate enhanced benchmark report."""
         if not self.start_time:
             return
@@ -1629,7 +1664,7 @@ class ConcurrentTestRunner(DiscoverRunner):
 
         logger.info(f"{'='*60}")
 
-    def _log_prometheus_metrics(self):
+    def _log_prometheus_metrics(self) -> None:
         """Log Prometheus metrics."""
         metrics_summary = self.prometheus_metrics.get_metrics_summary()
 
@@ -1640,7 +1675,7 @@ class ConcurrentTestRunner(DiscoverRunner):
             else:
                 logger.info(f"  {key}: {value}")
 
-    def _fallback_to_sequential(self, test_labels, **kwargs):
+    def _fallback_to_sequential(self, test_labels: Any, **kwargs: Any) -> int:
         """
         Fallback to sequential testing.
 
@@ -1652,13 +1687,16 @@ class ConcurrentTestRunner(DiscoverRunner):
             int: Number of failures
         """
         logger.info("[CONCURRENT] Running tests sequentially")
-        return super().run_tests(test_labels, **kwargs)
+        return int(super().run_tests(test_labels, **kwargs))
 
-    def run_suite(self, suite):
+    def run_suite(self, suite: Any, **kwargs: Any) -> unittest.TestResult:
         """Run a test suite using the parent DiscoverRunner (preserves config)."""
-        return super().run_suite(suite)
+        # cast, not an int()-style coercion: DiscoverRunner is untyped here, so
+        # the parent call is Any. The object really is a TestResult, and callers
+        # read .failures/.errors/.skipped off it.
+        return cast(unittest.TestResult, super().run_suite(suite, **kwargs))
 
-    def setup_databases(self, **kwargs):
+    def setup_databases(self, **kwargs: Any) -> Any:
         """
         Setup databases for testing.
 
@@ -1671,7 +1709,7 @@ class ConcurrentTestRunner(DiscoverRunner):
         # Use parent implementation for database setup
         return super().setup_databases(**kwargs)
 
-    def teardown_databases(self, old_config, **kwargs):
+    def teardown_databases(self, old_config: Any, **kwargs: Any) -> None:
         """
         Teardown databases after testing.
 

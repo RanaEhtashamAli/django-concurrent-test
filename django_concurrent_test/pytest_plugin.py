@@ -7,7 +7,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Dict
+from typing import Any, Callable, Dict, Generator
 
 import pytest
 
@@ -28,7 +28,7 @@ from .timing_utils import (
 logger = logging.getLogger(__name__)
 
 
-def pytest_addoption(parser):
+def pytest_addoption(parser: pytest.Parser) -> None:
     """Add command-line options for concurrent testing."""
     group = parser.getgroup("concurrent", "Concurrent testing options")
 
@@ -96,7 +96,7 @@ def pytest_addoption(parser):
     )
 
 
-def pytest_configure(config):
+def pytest_configure(config: pytest.Config) -> None:
     """Configure pytest for concurrent testing."""
     try:
         concurrent = config.getoption("--concurrent", default=False)
@@ -140,7 +140,7 @@ def pytest_configure(config):
         )
 
 
-def pytest_sessionstart(session):
+def pytest_sessionstart(session: pytest.Session) -> None:
     """Handle session start for concurrent testing."""
     try:
         concurrent = session.config.getoption("--concurrent", default=False)
@@ -164,7 +164,7 @@ def pytest_sessionstart(session):
                 )
 
 
-def pytest_sessionfinish(session, exitstatus):
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     """Handle session finish for concurrent testing."""
     try:
         concurrent = session.config.getoption("--concurrent", default=False)
@@ -182,10 +182,11 @@ def pytest_sessionfinish(session, exitstatus):
                 plugin = session.config.pluginmanager.get_plugin(
                     "concurrent_test_plugin"
                 )
-                if hasattr(plugin, "timings") and plugin.timings:
-                    save_timings(plugin.timings, export_timings_path)
+                timings = getattr(plugin, "timings", None)
+                if timings:
+                    save_timings(timings, export_timings_path)
                     logger.info(
-                        f"Exported {len(plugin.timings)} timing records to "
+                        f"Exported {len(timings)} timing records to "
                         f"{export_timings_path}"
                     )
             except Exception as e:
@@ -200,10 +201,11 @@ def pytest_sessionfinish(session, exitstatus):
                 plugin = session.config.pluginmanager.get_plugin(
                     "concurrent_test_plugin"
                 )
-                if hasattr(plugin, "timings") and plugin.timings:
-                    export_timings_to_csv(plugin.timings, export_csv_path)
+                timings = getattr(plugin, "timings", None)
+                if timings:
+                    export_timings_to_csv(timings, export_csv_path)
                     logger.info(
-                        f"Exported {len(plugin.timings)} timing records to CSV "
+                        f"Exported {len(timings)} timing records to CSV "
                         f"{export_csv_path}"
                     )
             except Exception as e:
@@ -221,9 +223,9 @@ class ConcurrentTestPlugin:
     report phase to collect per-test timing and status information.
     """
 
-    def __init__(self, config):
+    def __init__(self, config: pytest.Config) -> None:
         self.config = config
-        self.timings = {}
+        self.timings: Dict[str, Any] = {}
         self._lock = threading.Lock()
 
         import_csv_path = config.getoption("--import-timings-csv", default=None)
@@ -239,7 +241,9 @@ class ConcurrentTestPlugin:
                 logger.warning(f"Failed to import CSV timings: {e}")
 
     @pytest.hookimpl(hookwrapper=True)
-    def pytest_runtest_makereport(self, item, call):
+    def pytest_runtest_makereport(
+        self, item: pytest.Item, call: pytest.CallInfo
+    ) -> Generator[None, Any, None]:
         """Collect per-test timing after each test call phase completes."""
         outcome = yield
         if call.when == "call":
@@ -259,11 +263,13 @@ class ConcurrentTestPlugin:
                 }
 
 
-def _execute_test_with_timeout(test_func, timeout_seconds):
+def _execute_test_with_timeout(
+    test_func: Callable[[], Any], timeout_seconds: float
+) -> float:
     """Execute a test function with a timeout using threading."""
-    result = {"success": False, "error": None, "duration": 0}
+    result: Dict[str, Any] = {"success": False, "error": None, "duration": 0.0}
 
-    def run_test():
+    def run_test() -> None:
         try:
             start_time = time.time()
             test_func()
@@ -283,7 +289,7 @@ def _execute_test_with_timeout(test_func, timeout_seconds):
     if not result["success"]:
         raise Exception(result["error"])
 
-    return result["duration"]
+    return float(result["duration"])
 
 
 def _get_worker_log_prefix(worker_id: int, database_name: str) -> str:
@@ -291,7 +297,7 @@ def _get_worker_log_prefix(worker_id: int, database_name: str) -> str:
     return f"[WORKER-{worker_id:02d}:{database_name}]"
 
 
-def _log_worker_start(worker_id: int, database_name: str, test_count: int):
+def _log_worker_start(worker_id: int, database_name: str, test_count: int) -> None:
     """Log worker startup information."""
     logger.info(
         f"{_get_worker_log_prefix(worker_id, database_name)} Starting with "
@@ -301,7 +307,7 @@ def _log_worker_start(worker_id: int, database_name: str, test_count: int):
 
 def _log_worker_complete(
     worker_id: int, database_name: str, completed_tests: int, total_duration: float
-):
+) -> None:
     """Log worker completion information."""
     logger.info(
         f"{_get_worker_log_prefix(worker_id, database_name)} Completed "
@@ -311,7 +317,7 @@ def _log_worker_complete(
 
 def _log_test_result(
     worker_id: int, database_name: str, test_name: str, duration: float, status: str
-):
+) -> None:
     """Log individual test results."""
     logger.info(
         f"{_get_worker_log_prefix(worker_id, database_name)} {test_name}: {status} "
@@ -319,7 +325,7 @@ def _log_test_result(
     )
 
 
-def _generate_benchmark_json(timings: Dict[str, Any], output_path: str):
+def _generate_benchmark_json(timings: Dict[str, Any], output_path: str) -> None:
     """Generate benchmark JSON output with detailed statistics."""
     if not timings:
         logger.warning("No timing data available for benchmark output")

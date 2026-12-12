@@ -11,7 +11,7 @@ from typing import Any, Dict
 logger = logging.getLogger(__name__)
 
 
-def load_test_timings(file_path="test_timings.json") -> Dict[str, Any]:
+def load_test_timings(file_path: str = "test_timings.json") -> Dict[str, Any]:
     """
     Load test timing data from a JSON file.
 
@@ -24,7 +24,17 @@ def load_test_timings(file_path="test_timings.json") -> Dict[str, Any]:
     try:
         if os.path.exists(file_path):
             with open(file_path, "r") as f:
-                return json.load(f)
+                data = json.load(f)
+            # json.load returns whatever the file holds. A list or a string
+            # here would be handed to callers that index it by test id, so
+            # anything but an object is treated as no data at all.
+            if not isinstance(data, dict):
+                warnings.warn(
+                    f"Ignoring {file_path}: expected a JSON object, "
+                    f"found {type(data).__name__}"
+                )
+                return {}
+            return data
         return {}
     except (json.JSONDecodeError, IOError) as e:
         warnings.warn(f"Failed to load test timings from {file_path}: {e}")
@@ -32,7 +42,9 @@ def load_test_timings(file_path="test_timings.json") -> Dict[str, Any]:
         return {}
 
 
-def save_test_timings(timings: Dict[str, Any], file_path="test_timings.json") -> bool:
+def save_test_timings(
+    timings: Dict[str, Any], file_path: str = "test_timings.json"
+) -> bool:
     """
     Save test timing data to a JSON file.
 
@@ -85,7 +97,7 @@ def get_average_timing(timings: Dict[str, Any]) -> float:
         return 0.0
 
     values = list(timings.values())
-    return sum(values) / len(values)
+    return float(sum(values)) / len(values)
 
 
 def get_slowest_tests(timings: Dict[str, Any], count: int = 10) -> list:

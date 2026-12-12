@@ -9,7 +9,7 @@ import logging
 import os
 import re
 from contextlib import contextmanager
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
 import psutil
 from django.conf import settings
@@ -23,7 +23,11 @@ logger = logging.getLogger(__name__)
 # here rather than inline because bandit's B105 heuristic fires on any string
 # assigned near the word "key", and a marker on a dict entry drifts off its
 # line the next time Black reformats the dict.
-_SECRET_KEY_ENV_VAR = "DJANGO_SECRET_KEY"  # nosec B105 - a variable name
+# The name of an environment variable, not a secret. Kept as a constant so
+# Black cannot reflow the nosec marker off the line it belongs to, and the
+# marker carries no trailing prose: bandit parses words after the test id as
+# further test ids and warns about each one.
+_SECRET_KEY_ENV_VAR = "DJANGO_SECRET_KEY"  # nosec B105
 
 # Environment variable names
 ENV_VARS = {
@@ -82,22 +86,25 @@ def get_env_var(key: str, default: Any = None, var_type: type = str) -> Any:
 
 def get_env_bool(key: str, default: bool = False) -> bool:
     """Get boolean environment variable."""
-    return get_env_var(key, default, bool)
+    # get_env_var returns Any because its result type depends on var_type;
+    # bool() re-asserts here what passing bool already guarantees, rather
+    # than casting and hoping.
+    return bool(get_env_var(key, default, bool))
 
 
 def get_env_int(key: str, default: int = 0) -> int:
     """Get integer environment variable."""
-    return get_env_var(key, default, int)
+    return int(get_env_var(key, default, int))
 
 
 def get_env_float(key: str, default: float = 0.0) -> float:
     """Get float environment variable."""
-    return get_env_var(key, default, float)
+    return float(get_env_var(key, default, float))
 
 
 def get_env_str(key: str, default: str = "") -> str:
     """Get string environment variable."""
-    return get_env_var(key, default, str)
+    return str(get_env_var(key, default, str))
 
 
 def is_production_database(name: Optional[str]) -> bool:
@@ -262,7 +269,7 @@ def usable_cpu_count() -> int:
     try:
         count = psutil.cpu_count(logical=True)
         if count:
-            return max(1, count)
+            return max(1, int(count))
     except Exception as e:  # pragma: no cover - the os.cpu_count path covers it
         logger.debug(f"psutil could not report a CPU count: {e}")
 
@@ -427,7 +434,7 @@ def validate_file_permissions(path: str) -> None:
 
 
 @contextmanager
-def security_context():
+def security_context() -> Iterator[None]:
     """
     Context manager for security validation.
 

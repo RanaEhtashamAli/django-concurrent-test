@@ -55,6 +55,8 @@ dev = [
     "mypy>=1.0.0",
     "isort>=5.0.0",
     "bandit>=1.7.0",
+    # mypy reports psutil as untyped without these.
+    "types-psutil>=5.9",
     "safety>=2.0.0",
 ]
 test = [
@@ -108,7 +110,10 @@ line_length = 88
 known_first_party = ["django_concurrent_test"]
 
 [tool.mypy]
-python_version = "3.9"
+# 3.10, not the 3.9 package floor: mypy no longer accepts python_version
+# below 3.10 and prints "Python 3.9 is not supported" while silently
+# checking against the running interpreter instead.
+python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true

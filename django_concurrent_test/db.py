@@ -11,7 +11,7 @@ import os
 import threading
 import time
 from contextlib import contextmanager
-from typing import List
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from django.db import connection, connections
 
@@ -27,7 +27,7 @@ from .security import (
 logger = logging.getLogger(__name__)
 
 
-def generate_template_fingerprint(connection) -> str:
+def generate_template_fingerprint(connection: Any) -> str:
     """Fingerprint the current schema so cached templates can be invalidated.
 
     The template database is only reusable while the schema it was cloned from
@@ -87,15 +87,15 @@ def generate_template_fingerprint(connection) -> str:
 
 
 # Thread-safe template cache
-_template_cache = {}
+_template_cache: Dict[str, str] = {}
 _template_cache_lock = threading.Lock()
 
 # Template fingerprinting for cache invalidation
-_template_fingerprints = {}
+_template_fingerprints: Dict[str, str] = {}
 _template_fingerprint_lock = threading.Lock()
 
 # Connection pool for worker databases
-_connection_pool = {}
+_connection_pool: Dict[str, Any] = {}
 _connection_pool_lock = threading.Lock()
 
 # Prefix for the Django aliases registered per worker by get_worker_connection.
@@ -131,11 +131,11 @@ def _unregister_worker_alias(worker_alias: str) -> None:
 class DatabaseCloner:
     """Base class for database cloning operations."""
 
-    def __init__(self, connection):
+    def __init__(self, connection: Any) -> None:
         self.connection = connection
         self.vendor = connection.vendor
 
-    def clone_database(self, worker_id):
+    def clone_database(self, worker_id: int) -> str:
         """
         Clone database for worker.
 
@@ -150,7 +150,7 @@ class DatabaseCloner:
         """
         raise NotImplementedError
 
-    def drop_database(self, db_name):
+    def drop_database(self, db_name: str) -> None:
         """
         Drop database.
 
@@ -162,7 +162,7 @@ class DatabaseCloner:
         """
         raise NotImplementedError
 
-    def database_exists(self, db_name):
+    def database_exists(self, db_name: str) -> bool:
         """
         Check if database exists.
 
@@ -185,12 +185,12 @@ class PostgreSQLCloner(DatabaseCloner):
     to ensure clean schema cloning without data.
     """
 
-    def __init__(self, connection):
+    def __init__(self, connection: Any) -> None:
         super().__init__(connection)
-        self._template_db_name = None
+        self._template_db_name: Optional[str] = None
         self._template_created = False
 
-    def _ensure_template_database(self):
+    def _ensure_template_database(self) -> None:
         """
         Ensure template database exists and is properly configured.
 
@@ -227,7 +227,8 @@ class PostgreSQLCloner(DatabaseCloner):
                     # Template version mismatch, refresh template
                     logger.info(
                         f"Template version mismatch, refreshing template (old: "
-                        f"{cached_fingerprint[:8]}, new: {current_fingerprint[:8]})"
+                        f"{cached_fingerprint[:8] if cached_fingerprint else 'none'}"
+                        f", new: {current_fingerprint[:8]})"
                     )
                     self._refresh_template(template_key)
 
@@ -274,7 +275,7 @@ class PostgreSQLCloner(DatabaseCloner):
                     f"Failed to create template database: {e}"
                 ) from e
 
-    def _refresh_template(self, template_key: str):
+    def _refresh_template(self, template_key: str) -> None:
         """
         Refresh template database when schema changes.
 
@@ -304,7 +305,7 @@ class PostgreSQLCloner(DatabaseCloner):
             logger.warning(f"Failed to refresh template: {e}")
             # Continue with template creation
 
-    def clone_database(self, worker_id):
+    def clone_database(self, worker_id: int) -> str:
         """
         Clone PostgreSQL database from the cached template database.
 
@@ -419,7 +420,7 @@ class PostgreSQLCloner(DatabaseCloner):
                 f"Failed to clone PostgreSQL databases in batch: {e}"
             ) from e
 
-    def drop_database(self, db_name):
+    def drop_database(self, db_name: str) -> None:
         """
         Drop PostgreSQL database.
 
@@ -452,7 +453,7 @@ class PostgreSQLCloner(DatabaseCloner):
                 f"Failed to drop PostgreSQL database {db_name}: {e}"
             ) from e
 
-    def database_exists(self, db_name):
+    def database_exists(self, db_name: str) -> bool:
         """
         Check if PostgreSQL database exists.
 
@@ -482,7 +483,7 @@ class SQLiteCloner(DatabaseCloner):
     Each worker gets its own temp file copy of the test database.
     """
 
-    def clone_database(self, worker_id):
+    def clone_database(self, worker_id: int) -> str:
         import sqlite3
         import tempfile
 
@@ -517,7 +518,7 @@ class SQLiteCloner(DatabaseCloner):
                 self.drop_database(path)
             raise
 
-    def drop_database(self, db_name):
+    def drop_database(self, db_name: str) -> None:
 
         try:
             if os.path.exists(db_name):
@@ -526,7 +527,7 @@ class SQLiteCloner(DatabaseCloner):
         except Exception as e:
             logger.warning(f"Failed to remove SQLite database {db_name}: {e}")
 
-    def database_exists(self, db_name):
+    def database_exists(self, db_name: str) -> bool:
 
         return os.path.exists(db_name)
 
@@ -541,12 +542,12 @@ class MySQLCloner(DatabaseCloner):
     ensure clean schema cloning without data.
     """
 
-    def __init__(self, connection):
+    def __init__(self, connection: Any) -> None:
         super().__init__(connection)
-        self._template_db_name = None
+        self._template_db_name: Optional[str] = None
         self._template_created = False
 
-    def _ensure_template_database(self):
+    def _ensure_template_database(self) -> None:
         """
         Ensure template database exists and is properly configured.
 
@@ -615,7 +616,7 @@ class MySQLCloner(DatabaseCloner):
                     f"Failed to create MySQL template database: {e}"
                 ) from e
 
-    def clone_database(self, worker_id):
+    def clone_database(self, worker_id: int) -> str:
         """
         Clone MySQL database using CREATE TABLE ... LIKE schema replication.
 
@@ -750,7 +751,7 @@ class MySQLCloner(DatabaseCloner):
                 f"Failed to clone MySQL databases in batch: {e}"
             ) from e
 
-    def drop_database(self, db_name):
+    def drop_database(self, db_name: str) -> None:
         """
         Drop MySQL database.
 
@@ -773,7 +774,7 @@ class MySQLCloner(DatabaseCloner):
                 f"Failed to drop MySQL database {db_name}: {e}"
             ) from e
 
-    def database_exists(self, db_name):
+    def database_exists(self, db_name: str) -> bool:
         """
         Check if MySQL database exists.
 
@@ -798,7 +799,7 @@ class MySQLCloner(DatabaseCloner):
             return False
 
 
-def get_database_cloner(connection):
+def get_database_cloner(connection: Any) -> DatabaseCloner:
     """
     Get appropriate database cloner for connection.
 
@@ -826,7 +827,7 @@ def get_database_cloner(connection):
         )
 
 
-def get_thread_safe_connection(alias: str = "default"):
+def get_thread_safe_connection(alias: str = "default") -> Any:
     """
     Get a thread-safe database connection for worker operations.
 
@@ -858,7 +859,9 @@ def get_thread_safe_connection(alias: str = "default"):
         ) from e
 
 
-def get_worker_connection(worker_id: int, database_name: str, alias: str = "default"):
+def get_worker_connection(
+    worker_id: int, database_name: str, alias: str = "default"
+) -> Any:
     """
     Get a dedicated database connection for a specific worker.
 
@@ -917,7 +920,9 @@ def get_worker_connection(worker_id: int, database_name: str, alias: str = "defa
             ) from e
 
 
-def close_worker_connection(worker_id: int, database_name: str, alias: str = "default"):
+def close_worker_connection(
+    worker_id: int, database_name: str, alias: str = "default"
+) -> None:
     """
     Close and remove a worker's database connection from the pool.
 
@@ -943,7 +948,7 @@ def close_worker_connection(worker_id: int, database_name: str, alias: str = "de
         _unregister_worker_alias(worker_alias)
 
 
-def clear_connection_pool():
+def clear_connection_pool() -> None:
     """
     Clear all connections from the connection pool.
 
@@ -977,7 +982,7 @@ def clear_connection_pool():
         logger.info("Connection pool cleared")
 
 
-def get_connection_pool_stats():
+def get_connection_pool_stats() -> Dict[str, Any]:
     """
     Get statistics about the current connection pool.
 
@@ -994,7 +999,7 @@ def get_connection_pool_stats():
 
 
 @contextmanager
-def worker_database(worker_id, connection):
+def worker_database(worker_id: int, connection: Any) -> Iterator[Tuple[str, Any]]:
     """
     Context manager for worker database operations with thread-safe connections.
 
@@ -1044,7 +1049,9 @@ def worker_database(worker_id, connection):
 
 
 @contextmanager
-def worker_database_with_isolation(worker_id, connection):
+def worker_database_with_isolation(
+    worker_id: int, connection: Any
+) -> Iterator[Tuple[str, Any]]:
     """
     Context manager for worker database operations with isolation verification.
 
@@ -1080,14 +1087,14 @@ def worker_database_with_isolation(worker_id, connection):
 
                 # Insert a test record. The table name is an identifier and
                 # so cannot be bound; worker_id is an int this package
-                # generated, asserted here so that stays true.
+                # generated, asserted here so that stays true. The statement
+                # lives in a named variable so the nosec marker sits on the
+                # line bandit reports and cannot be reflowed off it.
                 if not isinstance(worker_id, int):
                     raise TypeError(f"worker_id must be an int, got {worker_id!r}")
-                cursor.execute(
-                    f"INSERT INTO worker_{worker_id}_test (worker_id) "  # nosec B608
-                    "VALUES (%s)",
-                    [worker_id],
-                )
+                table = f"worker_{worker_id}_test"
+                sql = f"INSERT INTO {table} (worker_id) VALUES (%s)"  # nosec B608
+                cursor.execute(sql, [worker_id])
 
             yield (worker_db_name, worker_connection)
 
@@ -1102,7 +1109,7 @@ def worker_database_with_isolation(worker_id, connection):
                 )
 
 
-def setup_test_databases(worker_count):
+def setup_test_databases(worker_count: int) -> List[str]:
     """
     Setup test databases for concurrent testing using batch operations.
 
@@ -1158,7 +1165,9 @@ def setup_test_databases(worker_count):
         raise DatabaseCloneException(f"Failed to setup test databases: {e}") from e
 
 
-def setup_test_databases_with_connections(worker_count):
+def setup_test_databases_with_connections(
+    worker_count: int,
+) -> Dict[int, Tuple[str, Any]]:
     """
     Setup test databases and create worker connections.
 
@@ -1222,7 +1231,7 @@ def setup_test_databases_with_connections(worker_count):
         ) from e
 
 
-def teardown_test_databases(database_names):
+def teardown_test_databases(database_names: List[str]) -> None:
     """
     Teardown test databases with connection cleanup.
 
@@ -1260,7 +1269,9 @@ def teardown_test_databases(database_names):
             logger.warning(f"Failed to drop test database {db_name}: {e}")
 
 
-def teardown_test_databases_with_connections(worker_connections):
+def teardown_test_databases_with_connections(
+    worker_connections: Dict[int, Tuple[str, Any]],
+) -> None:
     """
     Teardown test databases and close worker connections.
 
@@ -1287,7 +1298,7 @@ def teardown_test_databases_with_connections(worker_connections):
     teardown_test_databases(database_names)
 
 
-def wait_for_database_ready(db_name, timeout=30):
+def wait_for_database_ready(db_name: str, timeout: int = 30) -> bool:
     """
     Wait for database to be ready with thread-safe connection.
 
@@ -1335,7 +1346,7 @@ def wait_for_database_ready(db_name, timeout=30):
     )
 
 
-def terminate_connections(db_name, vendor):
+def terminate_connections(db_name: str, vendor: str) -> None:
     """
     Terminate all connections to a database.
 
@@ -1386,7 +1397,9 @@ def terminate_connections(db_name, vendor):
         logger.warning(f"Failed to terminate connections for {db_name}: {e}")
 
 
-def verify_database_isolation(worker_connections):
+def verify_database_isolation(
+    worker_connections: Dict[int, Tuple[str, Any]],
+) -> bool:
     """
     Verify that worker databases are properly isolated.
 

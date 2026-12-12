@@ -11,7 +11,7 @@ import random
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Tuple
 
 from django.conf import settings
 from django.http import HttpRequest, HttpResponse
@@ -248,7 +248,7 @@ class StateMutationMiddleware:
             get_response: Django's get_response callable
         """
         self.get_response = get_response
-        self._state_snapshots = {}
+        self._state_snapshots: Dict[str, Any] = {}
         self._lock = threading.Lock()
 
     def __call__(self, request: HttpRequest) -> HttpResponse:
@@ -294,7 +294,7 @@ class StateMutationMiddleware:
         Returns:
             Dictionary containing state snapshot
         """
-        snapshot = {}
+        snapshot: Dict[str, Any] = {}
 
         # Django settings (read-only copy)
         try:
@@ -396,8 +396,8 @@ class ConcurrencySimulationMiddleware:
         # requests. Deliberately the standard random module: this is
         # test timing, not a nonce, and reproducibility under a seed is
         # worth more here than unpredictability.
-        if random.random() < probability:  # nosec B311 - test jitter
-            delay = random.uniform(*delay_range)  # nosec B311 - test jitter
+        if random.random() < probability:  # nosec B311
+            delay = random.uniform(*delay_range)  # nosec B311
             logger.debug(f"Simulating concurrency with {delay:.3f}s delay")
             time.sleep(delay)
 
@@ -486,7 +486,7 @@ def simulate_concurrent_requests(
     def delayed_request(request_id: int) -> Any:
         """Execute a request with random delay."""
         # Random delay to simulate real-world conditions
-        delay = random.uniform(*delay_range)  # nosec B311 - test jitter
+        delay = random.uniform(*delay_range)  # nosec B311
         time.sleep(delay)
 
         try:
@@ -520,7 +520,7 @@ def simulate_concurrent_requests(
 
 
 @contextmanager
-def concurrent_test_context():
+def concurrent_test_context() -> Iterator[None]:
     """
     Context manager for setting up concurrent testing environment.
 
