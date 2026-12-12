@@ -19,6 +19,12 @@ from .exceptions import PermissionException, SecurityException
 
 logger = logging.getLogger(__name__)
 
+# The name of the environment variable Django reads its secret key from. Named
+# here rather than inline because bandit's B105 heuristic fires on any string
+# assigned near the word "key", and a marker on a dict entry drifts off its
+# line the next time Black reformats the dict.
+_SECRET_KEY_ENV_VAR = "DJANGO_SECRET_KEY"  # nosec B105 - a variable name
+
 # Environment variable names
 ENV_VARS = {
     "ENABLE_CONCURRENT": "DJANGO_ENABLE_CONCURRENT",
@@ -28,7 +34,7 @@ ENV_VARS = {
     "TELEMETRY": "DJANGO_TEST_TELEMETRY",
     "DEBUG": "DJANGO_DEBUG",
     "DATABASE_URL": "DATABASE_URL",
-    "SECRET_KEY": "DJANGO_SECRET_KEY",
+    "SECRET_KEY": _SECRET_KEY_ENV_VAR,
     "ALLOW_PRODUCTION_DB": "DJANGO_TEST_ALLOW_PRODUCTION_DB",
 }
 
@@ -257,8 +263,8 @@ def usable_cpu_count() -> int:
         count = psutil.cpu_count(logical=True)
         if count:
             return max(1, count)
-    except Exception:  # pragma: no cover - psutil failing is covered below
-        pass
+    except Exception as e:  # pragma: no cover - the os.cpu_count path covers it
+        logger.debug(f"psutil could not report a CPU count: {e}")
 
     return max(1, os.cpu_count() or 1)
 
@@ -490,6 +496,51 @@ def sanitize_database_name(name: str) -> str:
     if sanitized and sanitized[0].isdigit():
         sanitized = "_" + sanitized
     return sanitized[:63]
+
+
+# A database or table name that is safe to interpolate into SQL. Identifiers
+# cannot be bound as parameters, so a name reaching CREATE DATABASE or DROP
+# DATABASE has to be checked instead.
+_SAFE_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# PostgreSQL's NAMEDATALEN limit.
+MAX_IDENTIFIER_LENGTH = 63
+
+
+def assert_safe_identifier(name: str, what: str = "identifier") -> str:
+    """
+    Check a name that is about to be interpolated into SQL as an identifier.
+
+    sanitize_database_name() rewrites a name at the point it is generated.
+    This is the complementary check at the point the name reaches SQL, where
+    a path that never called the sanitizer -- several read the name straight
+    out of ``settings.DATABASES`` -- would otherwise go through unexamined.
+    It raises rather than rewriting, because silently altering the name a
+    caller asked to drop is its own kind of surprise.
+
+    Args:
+        name: The identifier to check
+        what: What the identifier names, for the error message
+
+    Returns:
+        The name, unchanged, if it is safe to interpolate
+
+    Raises:
+        SecurityException: If the name is not a plain SQL identifier
+    """
+    if not isinstance(name, str) or not _SAFE_IDENTIFIER.match(name):
+        raise SecurityException(
+            f"Refusing to use {name!r} as a {what}: only letters, digits and "
+            "underscores are allowed, and it may not start with a digit. "
+            "This name would be interpolated into SQL directly, because an "
+            "identifier cannot be passed as a bound parameter."
+        )
+    if len(name) > MAX_IDENTIFIER_LENGTH:
+        raise SecurityException(
+            f"Refusing to use a {what} of {len(name)} characters "
+            f"({name!r}); the limit is {MAX_IDENTIFIER_LENGTH}."
+        )
+    return name
 
 
 def get_safe_worker_database_name(base_name: str, worker_id: int) -> str:

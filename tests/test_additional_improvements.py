@@ -46,12 +46,17 @@ class DatabaseVendorAbstractionTestCase(TestCase):
 
         # Compare on collapsed whitespace: the statement is written as a
         # multi-line string, and its exact indentation is not the contract.
-        executed = " ".join(mock_cursor.execute.call_args[0][0].split())
+        sql, params = mock_cursor.execute.call_args[0]
+        executed = " ".join(sql.split())
         self.assertEqual(
             executed,
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-            "WHERE datname = 'test_db' AND pid <> pg_backend_pid()",
+            "WHERE datname = %s AND pid <> pg_backend_pid()",
         )
+        # The name must arrive as a bound parameter, not spliced into the
+        # statement. datname is a value, so there is no reason for it to be.
+        self.assertEqual(list(params), ["test_db"])
+        self.assertNotIn("test_db", executed)
 
     @patch("django_concurrent_test.db.connection")
     def test_terminate_connections_mysql(self, mock_connection):
@@ -69,9 +74,16 @@ class DatabaseVendorAbstractionTestCase(TestCase):
         ]
         self.assertIn(
             "SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist "
-            "WHERE db = 'test_db' AND id <> CONNECTION_ID()",
+            "WHERE db = %s AND id <> CONNECTION_ID()",
             statements,
         )
+        # The database name is bound, not spliced into the statement.
+        select_call = next(
+            c
+            for c in mock_cursor.execute.call_args_list
+            if "information_schema.processlist" in c[0][0]
+        )
+        self.assertEqual(list(select_call[0][1]), ["test_db"])
         # Should execute the KILL commands
         mock_cursor.execute.assert_any_call("KILL 123;")
         mock_cursor.execute.assert_any_call("KILL 456;")

@@ -71,9 +71,14 @@ def generate_template_fingerprint(connection) -> str:
         # A fingerprint we cannot compute must not be allowed to silently
         # match a cached one, so fall back to a value that never repeats.
         logger.warning(f"Failed to fingerprint schema, treating template as stale: {e}")
-        return hashlib.md5(f"unfingerprintable-{time.time()}".encode()).hexdigest()
+        return hashlib.sha256(f"unfingerprintable-{time.time()}".encode()).hexdigest()
 
-    digest = hashlib.md5()
+    # sha256, not md5: this is a change-detection fingerprint with no
+    # adversary, but md5 needs usedforsecurity=False to survive a
+    # FIPS-enabled OpenSSL build, and there is no reason to carry that
+    # caveat for a hash of a few hundred rows. Existing cached templates are
+    # treated as stale once and rebuilt.
+    digest = hashlib.sha256()
     for row in rows:
         digest.update("|".join("" if v is None else str(v) for v in row).encode())
         digest.update(b"\n")
@@ -430,10 +435,12 @@ class PostgreSQLCloner(DatabaseCloner):
         try:
             with self.connection.cursor() as cursor:
                 # Terminate connections to the database
+                # datname is a value, not an identifier, so it binds.
                 cursor.execute(
-                    f"SELECT pg_terminate_backend(pid) "
-                    f"FROM pg_stat_activity "
-                    f"WHERE datname = '{db_name}' AND pid <> pg_backend_pid()"
+                    "SELECT pg_terminate_backend(pid) "
+                    "FROM pg_stat_activity "
+                    "WHERE datname = %s AND pid <> pg_backend_pid()",
+                    [db_name],
                 )
 
                 # Drop the database
@@ -1071,9 +1078,14 @@ def worker_database_with_isolation(worker_id, connection):
                     )
                 """)
 
-                # Insert a test record
+                # Insert a test record. The table name is an identifier and
+                # so cannot be bound; worker_id is an int this package
+                # generated, asserted here so that stays true.
+                if not isinstance(worker_id, int):
+                    raise TypeError(f"worker_id must be an int, got {worker_id!r}")
                 cursor.execute(
-                    f"INSERT INTO worker_{worker_id}_test (worker_id) VALUES (%s)",
+                    f"INSERT INTO worker_{worker_id}_test (worker_id) "  # nosec B608
+                    "VALUES (%s)",
                     [worker_id],
                 )
 
@@ -1182,16 +1194,28 @@ def setup_test_databases_with_connections(worker_count):
         for worker_id, (database_name, conn) in worker_connections.items():
             try:
                 close_worker_connection(worker_id, database_name)
-            except Exception:
-                pass
+            except Exception as cleanup_error:
+                # Best-effort cleanup on a path that is already failing: the
+                # original exception is the one worth raising. Logged rather
+                # than swallowed, because a connection that will not close is
+                # exactly what someone debugging a hung run needs to see.
+                logger.debug(
+                    f"Could not close worker {worker_id} connection to "
+                    f"{database_name} during cleanup: {cleanup_error}"
+                )
 
         # Also cleanup databases
         cloner = get_database_cloner(connection)
         for database_name in database_names:
             try:
                 cloner.drop_database(database_name)
-            except Exception:
-                pass
+            except Exception as cleanup_error:
+                # As above: a leftover database is worth a line in the log,
+                # since the next run will collide with it.
+                logger.debug(
+                    f"Could not drop {database_name} during cleanup: "
+                    f"{cleanup_error}"
+                )
 
         raise DatabaseCloneException(
             f"Failed to setup test databases with connections: {e}"
@@ -1299,8 +1323,10 @@ def wait_for_database_ready(db_name, timeout=30):
                 test_connection.close()
                 return True
 
-            except Exception:
-                pass
+            except Exception as probe_error:
+                # Each candidate is tried in turn; a failure here means this
+                # one is not usable, not that the operation failed.
+                logger.debug(f"Isolation probe attempt failed: {probe_error}")
 
         time.sleep(0.1)
 
@@ -1321,20 +1347,26 @@ def terminate_connections(db_name, vendor):
         with connection.cursor() as cursor:
             if vendor == "postgresql":
                 # PostgreSQL implementation
-                cursor.execute(f"""
+                cursor.execute(
+                    """
                     SELECT pg_terminate_backend(pid)
                     FROM pg_stat_activity
-                    WHERE datname = '{db_name}'
+                    WHERE datname = %s
                     AND pid <> pg_backend_pid()
-                """)
+                    """,
+                    [db_name],
+                )
             elif vendor == "mysql":
                 # MySQL implementation
-                cursor.execute(f"""
+                cursor.execute(
+                    """
                     SELECT CONCAT('KILL ', id, ';')
                     FROM information_schema.processlist
-                    WHERE db = '{db_name}'
+                    WHERE db = %s
                     AND id <> CONNECTION_ID()
-                """)
+                    """,
+                    [db_name],
+                )
                 results = cursor.fetchall()
                 for result in results:
                     if result[0]:
@@ -1419,5 +1451,7 @@ def verify_database_isolation(worker_connections):
         try:
             with first_connection.cursor() as cursor:
                 cursor.execute("DROP TABLE IF EXISTS dct_isolation_test")
-        except Exception:
-            pass
+        except Exception as cleanup_error:
+            # In a finally block, so raising here would mask whatever the
+            # body was already raising.
+            logger.debug(f"Could not drop the isolation probe table: {cleanup_error}")

@@ -11,7 +11,11 @@ import signal
 import threading
 import time
 import unittest
-import xml.etree.ElementTree as ET
+
+# nosec B405 - used only to build the JUnit report (Element, SubElement,
+# indent, tostring). Nothing here parses XML, so the entity-expansion
+# attacks defusedxml exists to stop have no input to arrive on.
+import xml.etree.ElementTree as ET  # nosec B405
 
 try:
     import psutil

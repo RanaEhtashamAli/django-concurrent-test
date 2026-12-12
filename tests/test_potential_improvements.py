@@ -203,9 +203,11 @@ class TemplateVersioningTestCase(TestCase):
 
         fingerprint = generate_template_fingerprint(mock_connection)
 
-        # Should return a valid MD5 hash
+        # Should return a valid sha256 hex digest. Was md5 (32 chars);
+        # changed because md5 needs usedforsecurity=False to work under a
+        # FIPS-enabled OpenSSL and this is only change detection.
         self.assertIsInstance(fingerprint, str)
-        self.assertEqual(len(fingerprint), 32)  # MD5 hash length
+        self.assertEqual(len(fingerprint), 64)  # sha256 hex length
         self.assertTrue(all(c in "0123456789abcdef" for c in fingerprint))
 
 
@@ -237,12 +239,16 @@ class DatabaseBackendExpansionTestCase(TestCase):
 
         terminate_connections("test_db", "postgresql")
 
-        executed = " ".join(mock_cursor.execute.call_args[0][0].split())
+        sql, params = mock_cursor.execute.call_args[0]
+        executed = " ".join(sql.split())
         self.assertEqual(
             executed,
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-            "WHERE datname = 'test_db' AND pid <> pg_backend_pid()",
+            "WHERE datname = %s AND pid <> pg_backend_pid()",
         )
+        # Bound, not spliced: datname is a value.
+        self.assertEqual(list(params), ["test_db"])
+        self.assertNotIn("test_db", executed)
 
     @patch("django_concurrent_test.db.connection")
     def test_terminate_connections_mysql(self, mock_connection):
@@ -260,9 +266,15 @@ class DatabaseBackendExpansionTestCase(TestCase):
         ]
         self.assertIn(
             "SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist "
-            "WHERE db = 'test_db' AND id <> CONNECTION_ID()",
+            "WHERE db = %s AND id <> CONNECTION_ID()",
             statements,
         )
+        select_call = next(
+            c
+            for c in mock_cursor.execute.call_args_list
+            if "information_schema.processlist" in c[0][0]
+        )
+        self.assertEqual(list(select_call[0][1]), ["test_db"])
         # Should execute the KILL commands
         mock_cursor.execute.assert_any_call("KILL 123;")
         mock_cursor.execute.assert_any_call("KILL 456;")

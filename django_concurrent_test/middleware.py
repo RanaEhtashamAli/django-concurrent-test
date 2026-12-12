@@ -392,9 +392,12 @@ class ConcurrencySimulationMiddleware:
         delay_range = get_test_override("delay_range", (0.1, 0.5))
         probability = get_test_override("probability", 0.3)
 
-        # Random delay based on probability
-        if random.random() < probability:
-            delay = random.uniform(*delay_range)
+        # Jitter to shake out ordering assumptions between concurrent
+        # requests. Deliberately the standard random module: this is
+        # test timing, not a nonce, and reproducibility under a seed is
+        # worth more here than unpredictability.
+        if random.random() < probability:  # nosec B311 - test jitter
+            delay = random.uniform(*delay_range)  # nosec B311 - test jitter
             logger.debug(f"Simulating concurrency with {delay:.3f}s delay")
             time.sleep(delay)
 
@@ -483,7 +486,7 @@ def simulate_concurrent_requests(
     def delayed_request(request_id: int) -> Any:
         """Execute a request with random delay."""
         # Random delay to simulate real-world conditions
-        delay = random.uniform(*delay_range)
+        delay = random.uniform(*delay_range)  # nosec B311 - test jitter
         time.sleep(delay)
 
         try:
